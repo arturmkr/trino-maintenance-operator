@@ -56,6 +56,8 @@ spec:
             - {{ . | quote }}
             {{- end }}
           env:
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
             - name: GATEWAY_URL
               value: {{ .Values.gateway.url | quote }}
             {{- with .Values.gateway.credentialsSecret.name }}

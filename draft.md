@@ -1,5 +1,8 @@
 # Trino Maintenance Operator
 
+Historical design draft, not the current API. Use [README.md](README.md) for the implemented
+two-CRD model, Gateway-discovered routes and fail-closed admission.
+
 ## 1. High-level diagram
 
 ```text

@@ -6,8 +6,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,6 +19,9 @@ import (
 // DefaultUser is sent as X-Trino-User when no credentials are configured.
 // Trino requires a user even on unsecured deployments.
 const DefaultUser = "trino-maintenance-operator"
+
+// ErrUnavailable denotes an unreachable coordinator, not a malformed scrape or denied credentials.
+var ErrUnavailable = errors.New("coordinator unavailable")
 
 // Coordinator identifies one coordinator and how to authenticate against it.
 type Coordinator struct {
@@ -112,11 +117,19 @@ func (h *HTTPClient) get(ctx context.Context, c Coordinator, path, accept string
 	}
 	resp, err := h.http.Do(req)
 	if err != nil {
+		var network *net.OpError
+		if errors.As(err, &network) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
 		return nil, fmt.Errorf("calling coordinator %s%s: %w", c.URL, path, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		_ = resp.Body.Close()
+		switch resp.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return nil, fmt.Errorf("%w: HTTP %d", ErrUnavailable, resp.StatusCode)
+		}
 		return nil, fmt.Errorf("coordinator %s%s returned HTTP %d: %s", c.URL, path, resp.StatusCode, strings.TrimSpace(string(data)))
 	}
 	return resp.Body, nil

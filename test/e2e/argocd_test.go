@@ -92,7 +92,7 @@ func TestArgoUpgrade(t *testing.T) {
 	}
 
 	// A failed Sync wave may still be Running. Terminate it the way the
-	// Argo UI does, then submit the fixed chart. Never touch the group lock.
+	// Argo UI does, then submit the fixed chart. Never touch the Gateway lock.
 	app, err := a.apps.Get(ctx, "general-1", metav1.GetOptions{})
 	require.NoError(t, err)
 	if field(app, "status", "operationState", "phase") == "Running" {

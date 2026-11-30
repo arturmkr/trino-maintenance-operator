@@ -32,7 +32,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	trinov1alpha1 "github.com/arturmkr/trino-maintenance-operator/api/v1alpha1"
@@ -45,21 +44,20 @@ const (
 	tick       = 50 * time.Millisecond
 )
 
-// fixture creates a namespace, a routing group and clusters backed by fake
+// fixture creates a namespace and clusters backed by fake
 // coordinators, all registered as active backends in the fake gateway.
 type fixture struct {
 	namespace string
-	group     string
 	clusters  []string
 }
 
-func newFixture(prefix string, minAvailable int32, clusters ...string) *fixture {
-	f := &fixture{namespace: prefix + "-ns", group: prefix + "-group", clusters: clusters}
+func newFixture(prefix string, clusters ...string) *fixture {
+	f := &fixture{namespace: prefix + "-ns", clusters: clusters}
 	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: f.namespace}})).To(Succeed())
-	Expect(k8sClient.Create(ctx, &trinov1alpha1.TrinoRoutingGroup{
-		ObjectMeta: metav1.ObjectMeta{Name: f.group},
-		Spec:       trinov1alpha1.TrinoRoutingGroupSpec{MinAvailable: minAvailable},
-	})).To(Succeed())
+	DeferCleanup(func() {
+		Expect(k8sClient.DeleteAllOf(ctx, &trinov1alpha1.TrinoMaintenance{}, client.InNamespace(f.namespace))).To(Succeed())
+		Expect(k8sClient.DeleteAllOf(ctx, &trinov1alpha1.TrinoCluster{}, client.InNamespace(f.namespace))).To(Succeed())
+	})
 	for _, name := range clusters {
 		f.addCluster(name)
 	}
@@ -72,16 +70,11 @@ func (f *fixture) addCluster(name string) {
 }
 
 func (f *fixture) register(name, url string) {
-	fakeGateway.Set(gateway.Backend{Name: f.backend(name), ProxyTo: url, Active: true, RoutingGroup: f.group, Status: "HEALTHY"})
+	fakeGateway.Set(gateway.Backend{Name: f.backend(name), ProxyTo: url, Active: true, Status: "HEALTHY"})
 	Expect(k8sClient.Create(ctx, &trinov1alpha1.TrinoCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.namespace},
 		Spec: trinov1alpha1.TrinoClusterSpec{
-			RoutingGroup:   f.group,
-			GatewayBackend: f.backend(name),
-			Coordinator:    trinov1alpha1.CoordinatorSpec{URL: url},
-			Workload: &trinov1alpha1.TrinoClusterWorkload{
-				Coordinator: trinov1alpha1.WorkloadReference{Kind: trinov1alpha1.WorkloadKindDeployment, Name: name + "-coordinator"},
-			},
+			Coordinator: trinov1alpha1.CoordinatorSpec{URL: url},
 		},
 	})).To(Succeed())
 }
@@ -105,14 +98,10 @@ func (f *fixture) maintenance(cluster string, action trinov1alpha1.MaintenanceAc
 	return m
 }
 
-func (f *fixture) routingGroup() *trinov1alpha1.TrinoRoutingGroup {
-	g := &trinov1alpha1.TrinoRoutingGroup{}
-	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: f.group}, g)).To(Succeed())
-	return g
-}
-
-func (f *fixture) owner() *trinov1alpha1.ActiveMaintenance {
-	return f.routingGroup().Status.ActiveMaintenance
+func (f *fixture) owner() *window {
+	l, err := (&TrinoMaintenanceReconciler{Reader: k8sClient, LockNamespace: lockNamespace}).readWindow(ctx)
+	Expect(err).NotTo(HaveOccurred())
+	return l.owner
 }
 
 func (f *fixture) ownerName() string {
@@ -150,8 +139,76 @@ func expectReady(m *trinov1alpha1.TrinoMaintenance, status metav1.ConditionStatu
 
 var _ = Describe("TrinoMaintenance Controller", func() {
 	Describe("Drain", func() {
+		It("rejects two TrinoCluster registrations for the same coordinator before touching routing", func() {
+			f := newFixture("duplicate", "one", "two")
+			other := newFixture("duplicate-copy")
+			route, _ := fakeGateway.Get(f.backend("one"))
+			duplicate := &trinov1alpha1.TrinoCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "accidental-copy", Namespace: other.namespace},
+				Spec: trinov1alpha1.TrinoClusterSpec{
+					Coordinator: trinov1alpha1.CoordinatorSpec{URL: route.ProxyTo + "/"},
+				},
+			}
+			Expect(k8sClient.Create(ctx, duplicate)).To(Succeed())
+			m := f.maintenance("one", trinov1alpha1.ActionDrain)
+			Eventually(phase(m), eventually, tick).Should(Equal(trinov1alpha1.PhaseFailed))
+			Expect(message(m)()).To(ContainSubstring("duplicate-copy-ns/accidental-copy"))
+			Expect(f.owner()).To(BeNil())
+			Expect(fakeGateway.IsActive(f.backend("one"))).To(BeTrue())
+		})
+
+		It("drains a standalone ETL and keeps other rollouts waiting until ETL is back", func() {
+			etl := newFixture("etl", "etl")
+			general := newFixture("general", "general-1", "general-2")
+			first := etl.maintenance("etl", trinov1alpha1.ActionDrain)
+			Eventually(phase(first), eventually, tick).Should(Equal(trinov1alpha1.PhaseDrained))
+			Expect(fakeGateway.IsActive(etl.backend("etl"))).To(BeFalse())
+			etl.coordinator("etl").SetDown(true)
+			m := general.maintenance("general-1", trinov1alpha1.ActionDrain)
+			Eventually(phase(m), eventually, tick).Should(Equal(trinov1alpha1.PhaseWaiting))
+			resume := etl.maintenance("etl", trinov1alpha1.ActionResume)
+			Eventually(phase(resume), eventually, tick).Should(Equal(trinov1alpha1.PhaseResuming))
+			Consistently(phase(m), 2*waitingInterval, tick).Should(Equal(trinov1alpha1.PhaseWaiting))
+			Expect(fakeGateway.IsActive(general.backend("general-1"))).To(BeTrue())
+			Expect(fakeGateway.IsActive(general.backend("general-2"))).To(BeTrue())
+			etl.coordinator("etl").SetDown(false)
+			Eventually(phase(resume), eventually, tick).Should(Equal(trinov1alpha1.PhaseCompleted))
+			Eventually(phase(m), eventually, tick).Should(Equal(trinov1alpha1.PhaseDrained))
+			Expect(fakeGateway.IsActive(etl.backend("etl"))).To(BeTrue())
+		})
+
+		It("drains all routes, keeps the shared lock on retry and restores only the original active set", func() {
+			f := newFixture("aliases", "general", "peer")
+			other := newFixture("independent", "etl")
+			alias, _ := fakeGateway.Get(f.backend("general"))
+			alias.Name = "example/adhoc"
+			fakeGateway.Set(alias)
+			disabled := alias
+			disabled.Name, disabled.Active = "already-disabled", false
+			fakeGateway.Set(disabled)
+			first := f.maintenance("general", trinov1alpha1.ActionDrain)
+			Eventually(phase(first), eventually, tick).Should(Equal(trinov1alpha1.PhaseDrained))
+			Expect(fakeGateway.IsActive(alias.Name)).To(BeFalse())
+			Expect(fakeGateway.IsActive(f.backend("general"))).To(BeFalse())
+			Expect(fakeGateway.IsActive(other.backend("etl"))).To(BeTrue())
+			pending := f.maintenance("peer", trinov1alpha1.ActionDrain)
+			Eventually(phase(pending), eventually, tick).Should(Equal(trinov1alpha1.PhaseWaiting))
+			Expect(fakeGateway.IsActive(f.backend("peer"))).To(BeTrue())
+
+			f.deleteMaintenance(first)
+			again := f.maintenance("general", trinov1alpha1.ActionDrain)
+			Eventually(phase(again), eventually, tick).Should(Equal(trinov1alpha1.PhaseDrained))
+			Expect(f.owner().Routes).To(HaveLen(3))
+			resume := f.maintenance("general", trinov1alpha1.ActionResume)
+			Eventually(phase(resume), eventually, tick).Should(Equal(trinov1alpha1.PhaseCompleted))
+			Expect(fakeGateway.IsActive(alias.Name)).To(BeTrue())
+			Expect(fakeGateway.IsActive(f.backend("general"))).To(BeTrue())
+			Expect(fakeGateway.IsActive(disabled.Name)).To(BeFalse())
+			Eventually(phase(pending), eventually, tick).Should(Equal(trinov1alpha1.PhaseDrained))
+		})
+
 		It("deactivates the backend, waits for queries and reaches Drained", func() {
-			f := newFixture("drain", 2, "general-1", "general-2", "general-3")
+			f := newFixture("drain", "general-1", "general-2", "general-3")
 			f.coordinator("general-1").SetQueries(5, 1)
 
 			m := f.maintenance("general-1", trinov1alpha1.ActionDrain)
@@ -182,12 +239,12 @@ var _ = Describe("TrinoMaintenance Controller", func() {
 			Expect(cur.Status.ObservedGeneration).To(Equal(cur.Generation))
 			expectReady(m, metav1.ConditionTrue, "Drained")
 
-			By("keeping the routing group owned until Resume")
+			By("keeping the Gateway reserved until Resume")
 			Consistently(f.ownerName, 3*waitingInterval, tick).Should(Equal("general-1-drain"))
 		})
 
-		It("serialises maintenances within a routing group and hands over after Resume", func() {
-			f := newFixture("serial", 2, "general-1", "general-2", "general-3")
+		It("serialises maintenance across the Gateway and hands over after Resume", func() {
+			f := newFixture("serial", "general-1", "general-2", "general-3")
 
 			first := f.maintenance("general-1", trinov1alpha1.ActionDrain)
 			Eventually(phase(first), eventually, tick).Should(Equal(trinov1alpha1.PhaseDrained))
@@ -212,33 +269,20 @@ var _ = Describe("TrinoMaintenance Controller", func() {
 			Expect(f.ownerName()).To(Equal("general-2-drain"))
 		})
 
-		It("waits when availability policy forbids draining and proceeds once it allows", func() {
-			f := newFixture("avail", 2, "general-1", "general-2", "general-3")
-			b3, _ := fakeGateway.Get(f.backend("general-3"))
-			b3.Status = "UNHEALTHY"
-			fakeGateway.Set(b3)
-
+		It("does not require any other coordinator to be reachable or routable", func() {
+			f := newFixture("unavailable-peer", "general-1", "general-2")
+			other, _ := fakeGateway.Get(f.backend("general-2"))
+			other.Active, other.Status = false, "UNHEALTHY"
+			fakeGateway.Set(other)
+			f.coordinator("general-2").SetDown(true)
 			m := f.maintenance("general-1", trinov1alpha1.ActionDrain)
-
-			Eventually(phase(m), eventually, tick).Should(Equal(trinov1alpha1.PhaseWaiting))
-			Expect(message(m)()).To(ContainSubstring("minAvailable=2"))
-			Consistently(func() bool { return fakeGateway.IsActive(f.backend("general-1")) }, 3*waitingInterval, tick).Should(BeTrue())
-			Expect(f.owner()).To(BeNil(), "do not reserve the group before a drain is permitted")
-
-			By("not trusting a stale HEALTHY monitor result when the coordinator is down")
-			f.coordinator("general-3").SetDown(true)
-			b3.Status = "HEALTHY"
-			fakeGateway.Set(b3)
-			Consistently(phase(m), 3*waitingInterval, tick).Should(Equal(trinov1alpha1.PhaseWaiting))
-			Expect(fakeGateway.IsActive(f.backend("general-1"))).To(BeTrue())
-			By("recovering when the third coordinator really serves again")
-			f.coordinator("general-3").SetDown(false)
 			Eventually(phase(m), eventually, tick).Should(Equal(trinov1alpha1.PhaseDrained))
 			Expect(fakeGateway.IsActive(f.backend("general-1"))).To(BeFalse())
+			Expect(fakeGateway.IsActive(other.Name)).To(BeFalse())
 		})
 
 		It("is idempotent: a new Drain for an already drained backend completes without gateway writes", func() {
-			f := newFixture("idem", 2, "general-1", "general-2", "general-3")
+			f := newFixture("idem", "general-1", "general-2", "general-3")
 			first := f.maintenance("general-1", trinov1alpha1.ActionDrain)
 			Eventually(phase(first), eventually, tick).Should(Equal(trinov1alpha1.PhaseDrained))
 			f.deleteMaintenance(first) // ArgoCD BeforeHookCreation
@@ -254,19 +298,19 @@ var _ = Describe("TrinoMaintenance Controller", func() {
 		})
 
 		It("never treats unreadable metrics or missing workloads as idle", func() {
-			f := newFixture("unknown", 0, "a")
+			f := newFixture("unknown", "a", "b")
 			f.coordinator("a").SetQueries(5, 0)
 			f.coordinator("a").SetDown(true)
 			m := f.maintenance("a", trinov1alpha1.ActionDrain)
 			Eventually(message(m), eventually, tick).Should(ContainSubstring("waiting for coordinator metrics"))
 			Expect(get(m).Status.RunningQueries).To(BeNil())
-			Expect(f.routingGroup().Status.ActiveMaintenance.VerifiedOffline).To(BeFalse())
+			Expect(f.owner().VerifiedOffline).To(BeFalse())
 			f.coordinator("a").SetDown(false)
 			Eventually(message(m), eventually, tick).Should(ContainSubstring("5 running"))
 			Expect(phase(m)()).To(Equal(trinov1alpha1.PhaseDraining))
 		})
 		It("allows the failed rollout to be repaired only with proof from the same offline window", func() {
-			f := newFixture("repair", 2, "a", "b", "c")
+			f := newFixture("repair", "a", "b", "c")
 			first := f.maintenance("a", trinov1alpha1.ActionDrain)
 			Eventually(phase(first), eventually, tick).Should(Equal(trinov1alpha1.PhaseDrained))
 			f.coordinator("a").SetDown(true)
@@ -281,7 +325,7 @@ var _ = Describe("TrinoMaintenance Controller", func() {
 			Expect(fakeGateway.IsActive(f.backend("a"))).To(BeFalse())
 		})
 		It("fails closed on missing configuration or Gateway failure", func() {
-			f := newFixture("missing", 0, "a")
+			f := newFixture("missing", "a")
 			m := f.maintenance("ghost", trinov1alpha1.ActionDrain)
 			Eventually(phase(m), eventually, tick).Should(Equal(trinov1alpha1.PhaseFailed))
 			m = f.maintenance("ghost", trinov1alpha1.ActionResume)
@@ -293,7 +337,7 @@ var _ = Describe("TrinoMaintenance Controller", func() {
 			Expect(f.owner()).To(BeNil())
 		})
 		It("does not steal a vanished owner's slot", func() {
-			f := newFixture("held", 0, "a", "b")
+			f := newFixture("held", "a", "b")
 			old := f.maintenance("a", trinov1alpha1.ActionDrain)
 			Eventually(phase(old), eventually, tick).Should(Equal(trinov1alpha1.PhaseDrained))
 			f.deleteMaintenance(old)
@@ -302,7 +346,7 @@ var _ = Describe("TrinoMaintenance Controller", func() {
 			Expect(fakeGateway.IsActive(f.backend("b"))).To(BeTrue())
 		})
 		It("cannot write a late success onto a replacement hook", func() {
-			f := newFixture("replace", 0, "b")
+			f := newFixture("replace", "b")
 			gate := make(chan struct{})
 			started := make(chan struct{})
 			var once, release sync.Once
@@ -331,7 +375,7 @@ var _ = Describe("TrinoMaintenance Controller", func() {
 	})
 	Describe("Resume", func() {
 		It("rechecks the Drain identity after a slow coordinator health check", func() {
-			f := newFixture("slow-resume", 0)
+			f := newFixture("slow-resume", "b")
 			started, release := make(chan struct{}), make(chan struct{})
 			var once, released sync.Once
 			unblock := func() { released.Do(func() { close(release) }) }
@@ -359,7 +403,7 @@ var _ = Describe("TrinoMaintenance Controller", func() {
 			Expect(fakeGateway.IsActive(f.backend("a"))).To(BeFalse())
 		})
 		It("requires the matching completed Drain and waits for both health checks", func() {
-			f := newFixture("resume", 0, "a", "b")
+			f := newFixture("resume", "a", "b")
 			drain := f.maintenance("a", trinov1alpha1.ActionDrain)
 			Eventually(phase(drain), eventually, tick).Should(Equal(trinov1alpha1.PhaseDrained))
 			wrong := f.maintenance("b", trinov1alpha1.ActionResume)
@@ -383,7 +427,7 @@ var _ = Describe("TrinoMaintenance Controller", func() {
 			Expect(f.owner()).To(BeNil())
 		})
 		It("cannot activate an administratively offline backend without a drain", func() {
-			f := newFixture("unpaired", 0, "a")
+			f := newFixture("unpaired", "a")
 			b, _ := fakeGateway.Get(f.backend("a"))
 			b.Active = false
 			fakeGateway.Set(b)
@@ -392,7 +436,7 @@ var _ = Describe("TrinoMaintenance Controller", func() {
 			Expect(fakeGateway.IsActive(b.Name)).To(BeFalse())
 		})
 		It("fences an old pending Resume when the same named Drain is recreated", func() {
-			f := newFixture("fence", 0, "a")
+			f := newFixture("fence", "a", "b")
 			old := f.maintenance("a", trinov1alpha1.ActionDrain)
 			Eventually(phase(old), eventually, tick).Should(Equal(trinov1alpha1.PhaseDrained))
 			f.coordinator("a").SetStarting(true)
@@ -412,7 +456,7 @@ var _ = Describe("TrinoMaintenance Controller", func() {
 	})
 	Describe("Spec validation", func() {
 		It("rejects spec changes after creation", func() {
-			f := newFixture("immutable", 0, "general-1")
+			f := newFixture("immutable", "general-1", "general-2")
 			m := f.maintenance("general-1", trinov1alpha1.ActionDrain)
 			Eventually(phase(m), eventually, tick).Should(Equal(trinov1alpha1.PhaseDrained))
 
@@ -424,7 +468,7 @@ var _ = Describe("TrinoMaintenance Controller", func() {
 		})
 
 		It("rejects unknown actions", func() {
-			f := newFixture("badaction", 0)
+			f := newFixture("badaction")
 			m := &trinov1alpha1.TrinoMaintenance{
 				ObjectMeta: metav1.ObjectMeta{Name: "bad", Namespace: f.namespace},
 				Spec:       trinov1alpha1.TrinoMaintenanceSpec{ClusterName: "x", Action: "Restart"},
@@ -433,9 +477,9 @@ var _ = Describe("TrinoMaintenance Controller", func() {
 		})
 	})
 
-	Describe("End-to-end upgrade of a routing group", func() {
+	Describe("End-to-end upgrade of three clusters", func() {
 		It("upgrades three backends one at a time and keeps a failed backend off", func() {
-			f := newFixture("dod", 2, "general-1", "general-2", "general-3")
+			f := newFixture("dod", "general-1", "general-2", "general-3")
 			for _, c := range f.clusters {
 				f.coordinator(c).SetQueries(2, 0)
 			}
@@ -518,7 +562,7 @@ var _ = Describe("TrinoMaintenance Controller", func() {
 				f.deleteMaintenance(drains[next])
 				f.deleteMaintenance(r)
 			}
-			Eventually(func() *trinov1alpha1.ActiveMaintenance { return f.owner() }, eventually, tick).Should(BeNil())
+			Eventually(f.owner, eventually, tick).Should(BeNil())
 			for _, c := range f.clusters {
 				Expect(fakeGateway.IsActive(f.backend(c))).To(BeTrue())
 			}

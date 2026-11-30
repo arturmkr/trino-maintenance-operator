@@ -2,7 +2,7 @@
 // HTTP. It is packaged into a tiny image for the Argo CD test so that no real
 // Trino or Trino Gateway is needed.
 //
-//	fakebackend --mode=gateway --backend general-1=http://fake-trino-1:8080=general ...
+//	fakebackend --mode=gateway --backend general-1=http://fake-trino-1:8080 ...
 //	fakebackend --mode=trino --version=481
 package main
 
@@ -30,7 +30,7 @@ func main() {
 		version  = flag.String("version", "481", "Trino version reported by /v1/info (trino mode)")
 		backends backendFlags
 	)
-	flag.Var(&backends, "backend", "backend to pre-register as name=proxyTo=routingGroup (gateway mode, repeatable)")
+	flag.Var(&backends, "backend", "backend to pre-register as name=proxyTo (gateway mode, repeatable)")
 	flag.Parse()
 
 	var handler http.Handler
@@ -38,13 +38,13 @@ func main() {
 	case "gateway":
 		list := make([]gateway.Backend, 0, len(backends))
 		for _, spec := range backends {
-			parts := strings.SplitN(spec, "=", 3)
-			if len(parts) != 3 {
-				fmt.Fprintf(os.Stderr, "invalid --backend %q, want name=proxyTo=routingGroup\n", spec)
+			name, proxyTo, ok := strings.Cut(spec, "=")
+			if !ok || name == "" || proxyTo == "" {
+				fmt.Fprintf(os.Stderr, "invalid --backend %q, want name=proxyTo\n", spec)
 				os.Exit(2)
 			}
 			list = append(list, gateway.Backend{
-				Name: parts[0], ProxyTo: parts[1], RoutingGroup: parts[2], Active: true, Status: "HEALTHY",
+				Name: name, ProxyTo: proxyTo, Active: true, Status: "HEALTHY",
 			})
 		}
 		handler = fakes.NewGateway(list...)

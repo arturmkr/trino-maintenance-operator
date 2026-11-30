@@ -1,4 +1,4 @@
-# permissions to do leader election.
+# Namespaced reconciliation receipt and manager leader election.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -12,13 +12,13 @@ rules:
   resources:
   - configmaps
   verbs:
-  - get
-  - list
-  - watch
   - create
+- apiGroups: [""]
+  resources: [configmaps]
+  resourceNames: [trino-maintenance-window]
+  verbs:
+  - get
   - update
-  - patch
-  - delete
 - apiGroups:
   - coordination.k8s.io
   resources:

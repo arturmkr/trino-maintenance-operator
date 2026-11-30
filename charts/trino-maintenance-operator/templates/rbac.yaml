@@ -26,12 +26,12 @@ rules:
     verbs: [create, patch]
   - apiGroups: [trino.example.io]
     resources: [trinoclusters]
-    verbs: [get]
+    verbs: [get, list]
   - apiGroups: [trino.example.io]
-    resources: [trinomaintenances, trinoroutinggroups]
+    resources: [trinomaintenances]
     verbs: [get, list, watch]
   - apiGroups: [trino.example.io]
-    resources: [trinomaintenances/status, trinoroutinggroups/status]
+    resources: [trinomaintenances/status]
     verbs: [update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -48,7 +48,6 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "trino-maintenance-operator.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
-{{- if .Values.leaderElection.enabled }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -58,12 +57,21 @@ metadata:
   labels:
     {{- include "trino-maintenance-operator.labels" . | nindent 4 }}
 rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [trino-maintenance-window]
+    verbs: [get, update]
+{{- if .Values.leaderElection.enabled }}
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [get, list, watch, create, update, patch, delete]
   - apiGroups: [""]
     resources: [events]
     verbs: [create, patch]
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -80,7 +88,6 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "trino-maintenance-operator.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
-{{- end }}
 {{- if .Values.metrics.enabled }}
 ---
 # Lets the kube-apiserver delegated authn/authz of the metrics endpoint work

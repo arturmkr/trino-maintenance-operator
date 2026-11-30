@@ -98,7 +98,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodPost && path == "/webapp/getAllBackends":
 		writeJSON(w, map[string]any{"code": 200, "data": g.list(false)})
-	case r.Method == http.MethodGet && path == "/gateway/backend/all":
+	case r.Method == http.MethodGet && (path == "/gateway/backend/all" || path == "/entity/GATEWAY_BACKEND"):
 		writeJSON(w, g.list(false))
 	case r.Method == http.MethodGet && path == "/gateway/backend/active":
 		writeJSON(w, g.list(true))
@@ -106,6 +106,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.setActive(w, strings.TrimPrefix(path, "/gateway/backend/activate/"), true)
 	case r.Method == http.MethodPost && strings.HasPrefix(path, "/gateway/backend/deactivate/"):
 		g.setActive(w, strings.TrimPrefix(path, "/gateway/backend/deactivate/"), false)
+	case r.Method == http.MethodPost && path == "/entity" && r.URL.Query().Get("entityType") == "GATEWAY_BACKEND":
+		var b gateway.Backend
+		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+			http.Error(w, "invalid entity", http.StatusBadRequest)
+			return
+		}
+		g.setActive(w, b.Name, b.Active)
 	case r.Method == http.MethodPost && (path == "/gateway/backend/modify/add" || path == "/gateway/backend/modify/update"):
 		var b gateway.Backend
 		if err := json.NewDecoder(r.Body).Decode(&b); err != nil || b.Name == "" {

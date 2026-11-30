@@ -4,7 +4,11 @@ package maintenance
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"slices"
 	"strings"
 
 	api "github.com/arturmkr/trino-maintenance-operator/api/v1alpha1"
@@ -12,9 +16,9 @@ import (
 	"github.com/arturmkr/trino-maintenance-operator/internal/trino"
 )
 
-type Target struct {
-	Backend, Group string
-	Coordinator    trino.Coordinator
+type Route struct {
+	Name   string `json:"name"`
+	Active bool   `json:"active"`
 }
 
 type Service struct {
@@ -25,43 +29,79 @@ type Service struct {
 func NewService(gw gateway.Client, tr trino.Client) *Service { return &Service{gw, tr} }
 
 type Snapshot struct {
-	Backend      gateway.Backend
-	HealthyPeers int32
+	Routes      []gateway.Backend
+	coordinator string
 }
 
-// Inspect never combines Kubernetes declarations with Gateway membership. A
-// misregistered coordinator must not be allowed to prove another backend idle.
-func (s *Service) Inspect(ctx context.Context, t Target, minAvailable int32) (Snapshot, error) {
+func coordinatorKey(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", fmt.Errorf("expected an HTTP(S) coordinator URL without credentials, query or fragment")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+	}
+	return u.Scheme + "://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port) + strings.TrimRight(u.EscapedPath(), "/"), nil
+}
+
+// A cluster is identified by its coordinator URL, not by its route names.
+func (s *Service) Inspect(ctx context.Context, coordinatorURL string) (Snapshot, error) {
 	bs, err := s.Gateway.ListBackends(ctx)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	b, ok := gateway.FindBackend(bs, t.Backend)
-	if !ok {
-		return Snapshot{}, fmt.Errorf("backend %q is not registered in Trino Gateway", t.Backend)
+	endpoint, err := coordinatorKey(coordinatorURL)
+	if err != nil {
+		return Snapshot{}, err
 	}
-	if b.RoutingGroup != t.Group || strings.TrimRight(b.ProxyTo, "/") != strings.TrimRight(t.Coordinator.URL, "/") {
-		return Snapshot{}, fmt.Errorf("backend %q: Gateway routingGroup or proxyTo does not match TrinoCluster", b.Name)
-	}
-	view := Snapshot{Backend: b}
-	for _, peer := range bs {
-		if !b.Active || view.HealthyPeers >= minAvailable {
-			break
+	view := Snapshot{coordinator: endpoint}
+	for _, route := range bs {
+		key, err := coordinatorKey(route.ProxyTo)
+		if err != nil {
+			return Snapshot{}, fmt.Errorf("invalid address on Gateway route %q: %w", route.Name, err)
 		}
-		if peer.Name == b.Name || peer.RoutingGroup != t.Group || !peer.Active || peer.Status != "HEALTHY" {
-			continue
-		}
-		// Gateway's last monitor result can outlive a coordinator. /v1/info
-		// is public in Trino; never send the target's credentials to a peer.
-		if s.Healthy(ctx, trino.Coordinator{URL: peer.ProxyTo}) == nil {
-			view.HealthyPeers++
+		if key == endpoint {
+			view.Routes = append(view.Routes, route)
 		}
 	}
+	if len(view.Routes) == 0 {
+		return Snapshot{}, fmt.Errorf("no Gateway route points to coordinator %s", endpoint)
+	}
+	slices.SortFunc(view.Routes, func(a, b gateway.Backend) int { return strings.Compare(a.Name, b.Name) })
 	return view, nil
 }
 
-func (v Snapshot) CanDrain(minAvailable int32) bool {
-	return !v.Backend.Active || v.HealthyPeers >= minAvailable
+func (v Snapshot) Offline() bool {
+	return !slices.ContainsFunc(v.Routes, func(r gateway.Backend) bool { return r.Active })
+}
+
+func (v Snapshot) Serves(rawURL string) bool {
+	key, err := coordinatorKey(rawURL)
+	return err == nil && key == v.coordinator
+}
+
+func (v Snapshot) Receipt() []Route {
+	routes := make([]Route, len(v.Routes))
+	for i, r := range v.Routes {
+		routes[i] = Route{Name: r.Name, Active: r.Active}
+	}
+	return routes
+}
+
+func (v Snapshot) Matches(routes []Route) bool {
+	if len(routes) == 0 || len(routes) != len(v.Routes) {
+		return false
+	}
+	for i, r := range v.Routes {
+		if r.Name != routes[i].Name {
+			return false
+		}
+	}
+	return true
 }
 
 type Outcome struct {
@@ -77,19 +117,19 @@ func Result(phase api.MaintenancePhase, format string, args ...any) Outcome {
 // Drain performs at most one Gateway write and always observes OFF on a later
 // read before checking queries. verified means the same continuously OFF target
 // was already proven idle before a failed rollout.
-func (s *Service) Drain(ctx context.Context, t Target, v Snapshot, minAvailable int32, verified bool) Outcome {
-	if !v.CanDrain(minAvailable) {
-		return Result(api.PhaseWaiting, "only %d healthy peers in %s (minAvailable=%d)", v.HealthyPeers, t.Group, minAvailable)
-	}
-	if v.Backend.Active {
-		if err := s.Gateway.DeactivateBackend(ctx, t.Backend); err != nil {
-			return Result(api.PhaseFailed, "deactivating backend: %v", err)
+func (s *Service) Drain(ctx context.Context, c trino.Coordinator, v Snapshot, verified bool) Outcome {
+	for _, r := range v.Routes {
+		if !r.Active {
+			continue
 		}
-		return Result(api.PhaseDraining, "deactivation sent; waiting to observe backend OFF")
+		if err := s.Gateway.SetActive(ctx, r, false); err != nil {
+			return Result(api.PhaseFailed, "deactivating route %q: %v", r.Name, err)
+		}
+		return Result(api.PhaseDraining, "deactivation sent for %q; waiting to observe all routes OFF", r.Name)
 	}
-	stats, err := s.Trino.QueryStats(ctx, t.Coordinator)
+	stats, err := s.Trino.QueryStats(ctx, c)
 	if err != nil {
-		if verified {
+		if verified && errors.Is(err, trino.ErrUnavailable) {
 			return Result(api.PhaseDrained, "backend remains OFF after its previously verified drain")
 		}
 		return Result(api.PhaseDraining, "backend is OFF; waiting for coordinator metrics: %v", err)
@@ -101,7 +141,7 @@ func (s *Service) Drain(ctx context.Context, t Target, v Snapshot, minAvailable 
 }
 
 // Healthy checks the coordinator before allowing activation. Gateway's own
-// health observation is checked separately after the write, before releasing the group.
+// health observation is checked separately after the write, before releasing the Gateway.
 func (s *Service) Healthy(ctx context.Context, c trino.Coordinator) error {
 	info, err := s.Trino.Info(ctx, c)
 	if err != nil {
@@ -113,15 +153,28 @@ func (s *Service) Healthy(ctx context.Context, c trino.Coordinator) error {
 	return nil
 }
 
-func (s *Service) Resume(ctx context.Context, t Target, v Snapshot) Outcome {
-	if !v.Backend.Active {
-		if err := s.Gateway.ActivateBackend(ctx, t.Backend); err != nil {
-			return Result(api.PhaseFailed, "activating backend: %v", err)
+func (s *Service) Resume(ctx context.Context, v Snapshot, original []Route) Outcome {
+	if !v.Matches(original) {
+		return Result(api.PhaseFailed, "Gateway routes changed since Drain; refusing activation")
+	}
+	for i, r := range v.Routes {
+		if !original[i].Active {
+			if r.Active {
+				return Result(api.PhaseFailed, "previously disabled route %q was enabled externally", r.Name)
+			}
+			continue
 		}
-		return Result(api.PhaseResuming, "activation sent; waiting for Gateway to report active and healthy")
+		if !r.Active {
+			if err := s.Gateway.SetActive(ctx, r, true); err != nil {
+				return Result(api.PhaseFailed, "activating route %q: %v", r.Name, err)
+			}
+			return Result(api.PhaseResuming, "activation sent for %q; waiting for Gateway", r.Name)
+		}
 	}
-	if v.Backend.Status != "HEALTHY" {
-		return Result(api.PhaseResuming, "backend is active; waiting for Gateway health (status %q)", v.Backend.Status)
+	for _, r := range v.Routes {
+		if r.Active && r.Status != "HEALTHY" {
+			return Result(api.PhaseResuming, "waiting for Gateway health of %q (status %q)", r.Name, r.Status)
+		}
 	}
-	return Result(api.PhaseCompleted, "coordinator is ready and backend is routable in Gateway")
+	return Result(api.PhaseCompleted, "coordinator is ready; original routing state restored")
 }

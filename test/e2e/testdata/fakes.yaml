@@ -1,4 +1,4 @@
-# Argo owns the three coordinators; the platform owns the Gateway and policy.
+# Argo owns the three coordinators; Gateway owns the routing topology.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -26,9 +26,9 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - --mode=gateway
-            - --backend=general-1=http://fake-trino-1.trino-e2e.svc:8080=general
-            - --backend=general-2=http://fake-trino-2.trino-e2e.svc:8080=general
-            - --backend=general-3=http://fake-trino-3.trino-e2e.svc:8080=general
+            - --backend=general-1=http://fake-trino-1.trino-e2e.svc:8080
+            - --backend=general-2=http://fake-trino-2.trino-e2e.svc:8080
+            - --backend=general-3=http://fake-trino-3.trino-e2e.svc:8080
           ports:
             - containerPort: 8080
           securityContext:
@@ -46,10 +46,3 @@ spec:
   ports:
     - port: 8080
       targetPort: 8080
----
-apiVersion: trino.example.io/v1alpha1
-kind: TrinoRoutingGroup
-metadata:
-  name: general
-spec:
-  minAvailable: 2

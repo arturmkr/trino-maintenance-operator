@@ -40,8 +40,7 @@ const (
 type MaintenancePhase string
 
 const (
-	// PhaseWaiting: the operation cannot start yet (another backend of the routing
-	// group is under maintenance, or availability policy forbids it).
+	// PhaseWaiting: another Drain owns the Gateway maintenance window.
 	PhaseWaiting MaintenancePhase = "Waiting"
 	// PhaseDraining: backend is deactivated in the gateway, queries are still finishing.
 	PhaseDraining MaintenancePhase = "Draining"

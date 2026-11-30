@@ -3,6 +3,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,30 +11,25 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// Backend is a Trino cluster registered in Trino Gateway.
+// Backend is one Gateway route. Several routes can have the same ProxyTo.
 type Backend struct {
-	Name         string   `json:"name"`
-	ProxyTo      string   `json:"proxyTo"`
-	Active       bool     `json:"active"`
-	RoutingGroup string   `json:"routingGroup"`
-	Status       string   `json:"status"`
-	ExternalURL  string   `json:"externalUrl,omitempty"`
-	Tags         []string `json:"tags,omitempty"`
+	Name    string `json:"name"`
+	ProxyTo string `json:"proxyTo"`
+	Active  bool   `json:"active"`
+	Status  string `json:"status"`
 }
 
 // Client is the subset of the Trino Gateway API the operator needs.
 type Client interface {
 	// ListBackends returns every backend known to the gateway, active or not.
 	ListBackends(ctx context.Context) ([]Backend, error)
-	// ActivateBackend makes the gateway route new queries to the backend again.
-	ActivateBackend(ctx context.Context, name string) error
-	// DeactivateBackend stops the gateway from routing new queries to the backend.
-	// Queries already running on the backend are not affected.
-	DeactivateBackend(ctx context.Context, name string) error
+	// SetActive changes admission of new queries for one observed registration.
+	SetActive(ctx context.Context, backend Backend, active bool) error
 }
 
 // Credentials authenticate API calls. Username/Password use HTTP basic auth
@@ -109,7 +105,7 @@ func (c *HTTPClient) ListBackends(ctx context.Context) ([]Backend, error) {
 	seen := map[string]bool{}
 	backends := make([]Backend, 0, len(result.Data))
 	for _, row := range result.Data {
-		if row.Name == "" || seen[row.Name] || row.Active == nil {
+		if row.Name == "" || row.ProxyTo == "" || seen[row.Name] || row.Active == nil {
 			return nil, fmt.Errorf("incomplete or duplicate Gateway backend %q", row.Name)
 		}
 		row.Backend.Active = *row.Active
@@ -119,13 +115,65 @@ func (c *HTTPClient) ListBackends(ctx context.Context) ([]Backend, error) {
 	return backends, nil
 }
 
-func (c *HTTPClient) ActivateBackend(ctx context.Context, name string) error {
-	_, err := c.do(ctx, http.MethodPost, "/gateway/backend/activate/"+url.PathEscape(name), nil)
+func (c *HTTPClient) SetActive(ctx context.Context, backend Backend, active bool) error {
+	if strings.Contains(backend.Name, "/") {
+		return c.setEntityActive(ctx, backend, active)
+	}
+	action := "deactivate"
+	if active {
+		action = "activate"
+	}
+	_, err := c.do(ctx, http.MethodPost, "/gateway/backend/"+action+"/"+url.PathEscape(backend.Name), nil)
 	return err
 }
 
-func (c *HTTPClient) DeactivateBackend(ctx context.Context, name string) error {
-	_, err := c.do(ctx, http.MethodPost, "/gateway/backend/deactivate/"+url.PathEscape(name), nil)
+// Slash-containing names cannot reliably travel in a path parameter. Read the
+// writable configuration, not the monitor view, so a full-row update preserves
+// opaque configuration fields (including tags) and never posts health counters.
+func (c *HTTPClient) setEntityActive(ctx context.Context, expected Backend, active bool) error {
+	body, err := c.do(ctx, http.MethodGet, "/entity/GATEWAY_BACKEND", nil)
+	if err != nil {
+		return err
+	}
+	var configs []json.RawMessage
+	if err := json.Unmarshal(body, &configs); err != nil {
+		return fmt.Errorf("decoding Gateway configuration: %w", err)
+	}
+	var match json.RawMessage
+	var current bool
+	for _, raw := range configs {
+		var cfg struct {
+			Backend
+			Active *bool `json:"active"`
+		}
+		if err := json.Unmarshal(raw, &cfg); err != nil || cfg.Name == "" {
+			return fmt.Errorf("invalid Gateway backend configuration")
+		}
+		if cfg.Name != expected.Name {
+			continue
+		}
+		if match != nil || cfg.ProxyTo != expected.ProxyTo || cfg.Active == nil {
+			return fmt.Errorf("ambiguous or changed Gateway configuration for %q", expected.Name)
+		}
+		match = raw
+		current = *cfg.Active
+	}
+	if match == nil {
+		return fmt.Errorf("missing Gateway configuration for %q", expected.Name)
+	}
+	if current == active {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(match, &fields); err != nil {
+		return err
+	}
+	fields["active"] = json.RawMessage(strconv.FormatBool(active))
+	data, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	_, err = c.do(ctx, http.MethodPost, "/entity?entityType=GATEWAY_BACKEND", bytes.NewReader(data))
 	return err
 }
 

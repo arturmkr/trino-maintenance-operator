@@ -71,6 +71,9 @@ Image reference
 Validate gateway values
 */}}
 {{- define "trino-maintenance-operator.validateGateway" -}}
+{{- if and (gt (int .Values.replicaCount) 1) (not .Values.leaderElection.enabled) }}
+{{- fail "leader election is required for multiple operator replicas" }}
+{{- end }}
 {{- if not .Values.gateway.url }}
 {{- fail "gateway.url is required (base URL of the Trino Gateway)" }}
 {{- end }}

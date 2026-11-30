@@ -22,39 +22,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// WorkloadKind is the Kubernetes workload kind that runs a Trino component.
-// +kubebuilder:validation:Enum=Deployment;StatefulSet
-type WorkloadKind string
-
-const (
-	WorkloadKindDeployment  WorkloadKind = "Deployment"
-	WorkloadKindStatefulSet WorkloadKind = "StatefulSet"
-)
-
-// WorkloadReference points at the Kubernetes workload (in the TrinoCluster namespace)
-// that runs a Trino component.
-type WorkloadReference struct {
-	// kind of the workload.
-	// +required
-	Kind WorkloadKind `json:"kind"`
-
-	// name of the workload.
-	// +kubebuilder:validation:MinLength=1
-	// +required
-	Name string `json:"name"`
-}
-
-// TrinoClusterWorkload describes the Kubernetes workloads backing the cluster.
-type TrinoClusterWorkload struct {
-	// coordinator workload, informational only. Readiness does not prove query completion.
-	// +required
-	Coordinator WorkloadReference `json:"coordinator"`
-
-	// workers workload. Informational in v0.1.
-	// +optional
-	Workers *WorkloadReference `json:"workers,omitempty"`
-}
-
 // CoordinatorSpec describes how the operator reaches the Trino coordinator.
 type CoordinatorSpec struct {
 	// url is the base URL of the coordinator HTTP endpoint,
@@ -74,31 +41,13 @@ type CoordinatorSpec struct {
 
 // TrinoClusterSpec defines the desired state of TrinoCluster
 type TrinoClusterSpec struct {
-	// routingGroup is the name of the TrinoRoutingGroup this backend belongs to.
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="routingGroup is immutable"
-	// +kubebuilder:validation:MinLength=1
-	// +required
-	RoutingGroup string `json:"routingGroup"`
-
-	// gatewayBackend is the backend name registered in Trino Gateway.
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="gatewayBackend is immutable"
-	// +kubebuilder:validation:MinLength=1
-	// +required
-	GatewayBackend string `json:"gatewayBackend"`
-
 	// coordinator describes how to reach the Trino coordinator.
 	// +required
 	Coordinator CoordinatorSpec `json:"coordinator"`
-
-	// workload references the Kubernetes workloads running this cluster.
-	// +optional
-	Workload *TrinoClusterWorkload `json:"workload,omitempty"`
 }
 
 // +kubebuilder:object:root=true
-// +kubebuilder:printcolumn:name="Routing-Group",type=string,JSONPath=`.spec.routingGroup`
-// +kubebuilder:printcolumn:name="Gateway-Backend",type=string,JSONPath=`.spec.gatewayBackend`
-// +kubebuilder:printcolumn:name="Coordinator",type=string,JSONPath=`.spec.coordinator.url`,priority=1
+// +kubebuilder:printcolumn:name="Coordinator",type=string,JSONPath=`.spec.coordinator.url`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // TrinoCluster describes one real Trino/Starburst backend that sits behind Trino Gateway.

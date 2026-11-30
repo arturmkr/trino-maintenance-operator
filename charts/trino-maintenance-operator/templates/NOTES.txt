@@ -8,14 +8,8 @@ Gateway credentials: none (unauthenticated API)
 {{- end }}
 
 Next steps:
-  1. Declare an availability policy per routing group:
-       kubectl apply -f - <<EOF
-       apiVersion: trino.example.io/v1alpha1
-       kind: TrinoRoutingGroup
-       metadata: { name: general }
-       spec: { minAvailable: 2 }
-       EOF
-  2. Declare each Trino backend with a TrinoCluster next to its workload.
+  1. Register the physical coordinators and routing groups in Gateway.
+  2. Declare one TrinoCluster per coordinator with the same URL as its Gateway routes.
   3. Add the ArgoCD PreSync/PostSync hook templates and the health check from
      integrations/argocd/ to your Trino chart / ArgoCD configuration.
 

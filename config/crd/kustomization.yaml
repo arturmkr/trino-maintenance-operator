@@ -3,7 +3,6 @@
 # It should be run by config/default
 resources:
 - bases/trino.example.io_trinoclusters.yaml
-- bases/trino.example.io_trinoroutinggroups.yaml
 - bases/trino.example.io_trinomaintenances.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 

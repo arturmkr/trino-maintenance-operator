@@ -17,11 +17,11 @@ rules:
   - trinoclusters
   verbs:
   - get
+  - list
 - apiGroups:
   - trino.example.io
   resources:
   - trinomaintenances
-  - trinoroutinggroups
   verbs:
   - get
   - list
@@ -30,6 +30,5 @@ rules:
   - trino.example.io
   resources:
   - trinomaintenances/status
-  - trinoroutinggroups/status
   verbs:
   - update

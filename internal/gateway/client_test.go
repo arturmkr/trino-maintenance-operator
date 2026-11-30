@@ -2,6 +2,7 @@ package gateway_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -32,8 +33,8 @@ func TestNewHTTPClient_RejectsInvalidURL(t *testing.T) {
 
 func TestListActivateDeactivate(t *testing.T) {
 	fg := fakes.NewGateway(
-		gateway.Backend{Name: "general-1", ProxyTo: "http://g1:8080", Active: true, RoutingGroup: "general"},
-		gateway.Backend{Name: "general-2", ProxyTo: "http://g2:8080", Active: true, RoutingGroup: "general"},
+		gateway.Backend{Name: "general-1", ProxyTo: "http://g1:8080", Active: true},
+		gateway.Backend{Name: "general-2", ProxyTo: "http://g2:8080", Active: true},
 	)
 	c := newTestGateway(t, fg, gateway.Credentials{})
 	ctx := context.Background()
@@ -46,17 +47,19 @@ func TestListActivateDeactivate(t *testing.T) {
 		t.Fatalf("got %d backends", len(backends))
 	}
 	b, ok := gateway.FindBackend(backends, "general-2")
-	if !ok || !b.Active || b.RoutingGroup != "general" || b.ProxyTo != "http://g2:8080" {
+	if !ok || !b.Active || b.ProxyTo != "http://g2:8080" {
 		t.Fatalf("unexpected backend %+v", b)
 	}
 
-	if err := c.DeactivateBackend(ctx, "general-1"); err != nil {
+	b, _ = fg.Get("general-1")
+	if err := c.SetActive(ctx, b, false); err != nil {
 		t.Fatal(err)
 	}
 	if fg.IsActive("general-1") {
 		t.Fatal("general-1 should be inactive")
 	}
-	if err := c.ActivateBackend(ctx, "general-1"); err != nil {
+	b, _ = fg.Get("general-1")
+	if err := c.SetActive(ctx, b, true); err != nil {
 		t.Fatal(err)
 	}
 	if !fg.IsActive("general-1") {
@@ -68,7 +71,7 @@ func TestErrors(t *testing.T) {
 	fg := fakes.NewGateway()
 	c := newTestGateway(t, fg, gateway.Credentials{})
 
-	err := c.DeactivateBackend(context.Background(), "missing")
+	err := c.SetActive(context.Background(), gateway.Backend{Name: "missing"}, false)
 	var ge *gateway.Error
 	if !errors.As(err, &ge) || ge.StatusCode != http.StatusNotFound || !gateway.IsNotFound(err) {
 		t.Fatalf("expected 404 gateway error, got %v", err)
@@ -81,8 +84,39 @@ func TestErrors(t *testing.T) {
 	}
 }
 
+func TestSlashRouteUpdatePreservesConfiguration(t *testing.T) {
+	writes := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.RequestURI() {
+		case "GET /entity/GATEWAY_BACKEND":
+			_, _ = w.Write([]byte(`[{"name":"cell/one","routingGroup":"ad/hoc","proxyTo":"http://one","active":true,"tags":["gold"],"externalUrl":"https://ui","extra":{"key":7}}]`))
+		case "POST /entity?entityType=GATEWAY_BACKEND":
+			writes++
+			var fields map[string]json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&fields); err != nil || string(fields["active"]) != "false" || string(fields["routingGroup"]) != `"ad/hoc"` || string(fields["tags"]) != `["gold"]` || string(fields["externalUrl"]) != `"https://ui"` || string(fields["extra"]) != `{"key":7}` {
+				t.Errorf("lost route configuration: %s (%v)", fields, err)
+			}
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c, err := gateway.NewHTTPClient(srv.URL, gateway.Credentials{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := gateway.Backend{Name: "cell/one", ProxyTo: "http://one", Active: true}
+	if err := c.SetActive(t.Context(), b, false); err != nil {
+		t.Fatal(err)
+	}
+	b.ProxyTo = "http://different"
+	if err := c.SetActive(t.Context(), b, false); err == nil || writes != 1 {
+		t.Fatalf("changed endpoint accepted: %v, %d writes", err, writes)
+	}
+}
+
 func TestBasicAuth(t *testing.T) {
-	fg := fakes.NewGateway(gateway.Backend{Name: "general-1", Active: true})
+	fg := fakes.NewGateway(gateway.Backend{Name: "general-1", ProxyTo: "http://one", Active: true})
 	fg.Username, fg.Password = "api", "secret"
 
 	unauth := newTestGateway(t, fg, gateway.Credentials{})

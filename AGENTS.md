@@ -6,12 +6,12 @@ Operator that drains/resumes Trino backends behind Trino Gateway for ArgoCD-driv
 Read `README.md` (design, phases, failure semantics) and `integrations/argocd/README.md` first.
 
 Layout beyond the Kubebuilder defaults:
-- `internal/maintenance/service.go` - Drain/Resume decisions and the `minAvailable` policy. Pure Go,
+- `internal/maintenance/service.go` - Drain/Resume and selection of Gateway routes by coordinator URL. Pure Go,
   depends only on the `gateway.Client` / `trino.Client` interfaces. Put business logic here, not in
   the controller, and cover it with table tests in `service_test.go`.
 - `internal/controller/trinomaintenance_controller.go` - the only controller. Owns Kubernetes
-  concerns: routing-group ownership (optimistic concurrency on `TrinoRoutingGroup.status`),
-  status/conditions/events, requeue intervals. `TrinoCluster`/`TrinoRoutingGroup` have no controller.
+  concerns: Gateway-wide ownership (optimistic concurrency on the operator's namespaced ConfigMap),
+  status/conditions/events, requeue intervals. `TrinoCluster` has no controller.
 - `internal/fakes/` - HTTP fakes shared by unit tests, controller regressions and
   the Argo acceptance image (`test/fakebackend/`).
 - `charts/trino-maintenance-operator/` - hand-written Helm chart. CRDs in `crds/` are copied from
@@ -32,7 +32,7 @@ Notes:
 - Gateway credentials are read from `GATEWAY_USERNAME`/`GATEWAY_PASSWORD`/`GATEWAY_TOKEN` env only.
 - The TrinoMaintenance spec is immutable (CEL rule); a new operation = a new object.
 - Behavioural invariants to preserve: never activate a backend outside `Resume`; never deactivate
-  without owning the routing group and passing the availability check; `Failed` is terminal;
+  without owning the Gateway window and saving the original route flags; `Failed` is terminal;
   Drain is idempotent when the backend is already OFF.
 
 ## Project Structure

@@ -15,15 +15,8 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.routingGroup
-      name: Routing-Group
-      type: string
-    - jsonPath: .spec.gatewayBackend
-      name: Gateway-Backend
-      type: string
     - jsonPath: .spec.coordinator.url
       name: Coordinator
-      priority: 1
       type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
@@ -88,68 +81,8 @@ spec:
                 required:
                 - url
                 type: object
-              gatewayBackend:
-                description: gatewayBackend is the backend name registered in Trino
-                  Gateway.
-                minLength: 1
-                type: string
-                x-kubernetes-validations:
-                - message: gatewayBackend is immutable
-                  rule: self == oldSelf
-              routingGroup:
-                description: routingGroup is the name of the TrinoRoutingGroup this
-                  backend belongs to.
-                minLength: 1
-                type: string
-                x-kubernetes-validations:
-                - message: routingGroup is immutable
-                  rule: self == oldSelf
-              workload:
-                description: workload references the Kubernetes workloads running
-                  this cluster.
-                properties:
-                  coordinator:
-                    description: coordinator workload, informational only. Readiness
-                      does not prove query completion.
-                    properties:
-                      kind:
-                        description: kind of the workload.
-                        enum:
-                        - Deployment
-                        - StatefulSet
-                        type: string
-                      name:
-                        description: name of the workload.
-                        minLength: 1
-                        type: string
-                    required:
-                    - kind
-                    - name
-                    type: object
-                  workers:
-                    description: workers workload. Informational in v0.1.
-                    properties:
-                      kind:
-                        description: kind of the workload.
-                        enum:
-                        - Deployment
-                        - StatefulSet
-                        type: string
-                      name:
-                        description: name of the workload.
-                        minLength: 1
-                        type: string
-                    required:
-                    - kind
-                    - name
-                    type: object
-                required:
-                - coordinator
-                type: object
             required:
             - coordinator
-            - gatewayBackend
-            - routingGroup
             type: object
         required:
         - spec

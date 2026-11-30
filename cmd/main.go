@@ -83,7 +83,7 @@ func main() {
 	flag.StringVar(&gatewayURL, "gateway-url", os.Getenv(envGatewayURL),
 		"Base URL of the Trino Gateway, e.g. https://trino-gateway.example.com (env GATEWAY_URL). Required.")
 	flag.DurationVar(&waitingInterval, "waiting-interval", 15*time.Second,
-		"How often a Waiting TrinoMaintenance re-checks routing group ownership and availability.")
+		"How often a waiting Drain rechecks Gateway ownership.")
 	flag.DurationVar(&pollInterval, "poll-interval", 5*time.Second,
 		"How often a Draining/Resuming TrinoMaintenance re-reads coordinator metrics/health.")
 	flag.DurationVar(&httpTimeout, "http-timeout", 15*time.Second,
@@ -232,6 +232,7 @@ func main() {
 
 	if err := (&controller.TrinoMaintenanceReconciler{
 		Client:          mgr.GetClient(),
+		LockNamespace:   os.Getenv("POD_NAMESPACE"),
 		Recorder:        mgr.GetEventRecorder("trino-maintenance-operator"),
 		Maintenance:     maintenance.NewService(gatewayClient, trino.NewHTTPClient(httpClient)),
 		WaitingInterval: waitingInterval,

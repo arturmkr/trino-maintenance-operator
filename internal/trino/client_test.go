@@ -2,6 +2,7 @@ package trino_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -110,11 +111,24 @@ func TestHTTPClient_AgainstFakeCoordinator(t *testing.T) {
 	}
 
 	fc.SetDown(true)
-	if _, err := c.QueryStats(ctx, coord); err == nil {
-		t.Fatal("expected error when coordinator is down")
+	if _, err := c.QueryStats(ctx, coord); !errors.Is(err, trino.ErrUnavailable) {
+		t.Fatalf("expected unavailable coordinator: %v", err)
 	}
 	if _, err := c.Info(ctx, coord); err == nil {
 		t.Fatal("expected error when coordinator is down")
+	}
+}
+
+func TestReadableBadMetricsAreNotAnOutage(t *testing.T) {
+	for _, code := range []int{http.StatusOK, http.StatusUnauthorized, http.StatusNotFound} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(code)
+		}))
+		_, err := trino.NewHTTPClient(nil).QueryStats(t.Context(), trino.Coordinator{URL: srv.URL})
+		srv.Close()
+		if err == nil || errors.Is(err, trino.ErrUnavailable) {
+			t.Fatalf("HTTP %d with no metrics must not authorize checkpoint recovery: %v", code, err)
+		}
 	}
 }
 

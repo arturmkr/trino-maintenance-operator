@@ -1,8 +1,7 @@
 {{- if and .Values.maintenance.enabled .Values.maintenance.hooksEnabled }}
 # PostSync hook: ArgoCD creates it only after every synced resource is Healthy,
 # i.e. the new Trino version is running. The operator verifies the coordinator
-# answers /v1/info and activates the backend in Trino Gateway again, then releases
-# the routing group so the next backend may start its maintenance.
+# answers /v1/info and restores its routes before letting the next cluster proceed.
 # If the rollout failed, this hook is never created and the backend stays OFF.
 apiVersion: trino.example.io/v1alpha1
 kind: TrinoMaintenance

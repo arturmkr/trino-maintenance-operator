@@ -20,7 +20,7 @@ gateway:
   url: ""
   # Secret holding the credentials for the Gateway backend API. Keys:
   #   username / password - HTTP basic auth (Gateway form/basic authentication,
-  #                         preset user with USER and API privileges)
+  #                         USER and API privileges; also ADMIN for slash-containing backend names)
   #   token               - bearer token (Gateway JWT authentication)
   # All keys are optional; an empty name disables authentication.
   credentialsSecret:
@@ -30,7 +30,7 @@ gateway:
     namespace: ""
 
 operator:
-  # How often a Waiting TrinoMaintenance re-checks routing-group ownership and availability.
+  # How often a waiting Drain rechecks Gateway ownership.
   waitingInterval: 15s
   # How often a Draining/Resuming TrinoMaintenance re-reads coordinator metrics/health.
   pollInterval: 5s
@@ -111,5 +111,6 @@ priorityClassName: ""
 terminationGracePeriodSeconds: 10
 
 podDisruptionBudget:
+  # Optional Kubernetes PDB for operator pods only; unrelated to Trino maintenance.
   enabled: false
   minAvailable: 1

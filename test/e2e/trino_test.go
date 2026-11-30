@@ -43,7 +43,7 @@ func TestRealTrinoDrain(t *testing.T) {
 	service := maintenance.NewService(gwClient, trinoClient)
 
 	const identitySQL = "SELECT node_id FROM system.runtime.nodes WHERE coordinator"
-	var targets [2]maintenance.Target
+	var targets [2]trino.Coordinator
 	var identity [2]string
 	for i := range targets {
 		name := fmt.Sprintf("trino-%d", i+1)
@@ -60,20 +60,26 @@ func TestRealTrinoDrain(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, ip)
 		url := "http://" + ip + ":8080"
-		targets[i] = maintenance.Target{Backend: name, Group: "adhoc", Coordinator: trino.Coordinator{URL: url}}
+		targets[i] = trino.Coordinator{URL: url}
 		identity[i], err = scalar(ctx, url, identitySQL)
 		require.NoError(t, err)
 		_, err = scalar(ctx, url, `CREATE TABLE blackhole.default.slow (n bigint) WITH
 			(split_count=1, pages_per_split=20, rows_per_page=1, page_processing_delay='2s')`)
 		require.NoError(t, err)
 		require.NoError(t, gw.AddBackend(ctx, tcgateway.Backend{Name: name, ProxyTo: url, RoutingGroup: "adhoc"}))
+		// Each batch group has exactly one backend. Draining it must still work.
+		require.NoError(t, gw.AddBackend(ctx, tcgateway.Backend{Name: "batch/" + name, ProxyTo: url, RoutingGroup: "batch-" + name}))
 	}
 	require.NotEqual(t, identity[0], identity[1])
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		for _, target := range targets {
-			view, err := service.Inspect(ctx, target, 1)
-			assert.NoError(c, err)
-			assert.Equal(c, int32(1), view.HealthyPeers)
+			view, err := service.Inspect(ctx, target.URL)
+			if assert.NoError(c, err) && assert.Len(c, view.Routes, 2) {
+				for _, route := range view.Routes {
+					assert.True(c, route.Active)
+					assert.Equal(c, "HEALTHY", route.Status)
+				}
+			}
 		}
 	}, time.Minute, time.Second)
 
@@ -89,7 +95,7 @@ func TestRealTrinoDrain(t *testing.T) {
 	owner := -1
 	require.Eventually(t, func() bool {
 		for i, target := range targets {
-			s, err := trinoClient.QueryStats(ctx, target.Coordinator)
+			s, err := trinoClient.QueryStats(ctx, target)
 			if err == nil && s.Running > 0 {
 				owner = i
 				return true
@@ -98,12 +104,16 @@ func TestRealTrinoDrain(t *testing.T) {
 		return false
 	}, 25*time.Second, 500*time.Millisecond, "long query never observed on either coordinator")
 	target := targets[owner]
+	initial, err := service.Inspect(ctx, target.URL)
+	require.NoError(t, err)
+	routes := initial.Receipt()
+	require.Len(t, routes, 2)
 	drain := func() (maintenance.Outcome, error) {
-		view, err := service.Inspect(ctx, target, 1)
+		view, err := service.Inspect(ctx, target.URL)
 		if err != nil {
 			return maintenance.Outcome{}, err
 		}
-		return service.Drain(ctx, target, view, 1, false), nil
+		return service.Drain(ctx, target, view, false), nil
 	}
 	first, err := drain()
 	require.NoError(t, err)
@@ -133,11 +143,11 @@ func TestRealTrinoDrain(t *testing.T) {
 		assert.NoError(c, err)
 		assert.Equal(c, api.PhaseDrained, out.Phase, out.Message)
 	}, time.Minute, time.Second)
-	require.NoError(t, service.Healthy(ctx, target.Coordinator))
+	require.NoError(t, service.Healthy(ctx, target))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		view, err := service.Inspect(ctx, target, 1)
+		view, err := service.Inspect(ctx, target.URL)
 		if assert.NoError(c, err) {
-			out := service.Resume(ctx, target, view)
+			out := service.Resume(ctx, view, routes)
 			assert.Equal(c, api.PhaseCompleted, out.Phase, out.Message)
 		}
 	}, time.Minute, time.Second)

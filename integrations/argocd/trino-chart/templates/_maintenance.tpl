@@ -12,13 +12,6 @@ Name of the TrinoCluster: trino.commonLabels["trino-cluster"] or the release nam
 {{- end -}}
 
 {{/*
-Backend name in Trino Gateway.
-*/}}
-{{- define "trino.maintenance.gatewayBackend" -}}
-{{- default (include "trino.maintenance.clusterName" .) .Values.maintenance.gatewayBackend -}}
-{{- end -}}
-
-{{/*
 Coordinator URL.
 */}}
 {{- define "trino.maintenance.coordinatorUrl" -}}

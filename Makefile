@@ -50,6 +50,8 @@ helm-crds: ## Copy the generated CRDs into the Helm chart (keeps chart CRDs in s
 .PHONY: _helm-lint
 _helm-lint:
 	helm lint $(HELM_CHART) --set gateway.url=http://trino-gateway:8080
+	@! helm template test $(HELM_CHART) --set gateway.url=http://gateway --set replicaCount=2 --set leaderElection.enabled=false >/dev/null 2>&1
+	@test "$$(helm template test $(HELM_CHART) --set gateway.url=http://gateway --set leaderElection.enabled=false | grep -c 'resourceNames: \[trino-maintenance-window\]')" = 1
 	helm template test $(HELM_CHART) --namespace trino-operator-system \
 		--set gateway.url=https://trino-gateway.example.com \
 		--set gateway.credentialsSecret.name=trino-gateway-auth \

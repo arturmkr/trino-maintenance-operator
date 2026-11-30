@@ -82,7 +82,7 @@ func TestHealth(t *testing.T) {
 		wantMessage    string
 	}{
 		{"", "", "Progressing", "Waiting for trino-maintenance-operator"},
-		{"Waiting", "routing group busy", "Progressing", "Waiting: routing group busy"},
+		{"Waiting", "Gateway busy", "Progressing", "Waiting: Gateway busy"},
 		{"Draining", "5 running", "Progressing", "Draining: 5 running"},
 		{"Drained", "no queries", "Healthy", "Drained: no queries"},
 		{"Resuming", "", "Progressing", "Resuming"},

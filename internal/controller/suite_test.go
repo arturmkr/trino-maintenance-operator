@@ -28,10 +28,13 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -58,10 +61,11 @@ const (
 )
 
 var (
-	ctx       context.Context
-	cancel    context.CancelFunc
-	cfg       *rest.Config
-	k8sClient client.Client
+	ctx           context.Context
+	cancel        context.CancelFunc
+	cfg           *rest.Config
+	k8sClient     client.Client
+	lockNamespace string
 
 	fakeGateway       *fakes.Gateway
 	fakeGatewayServer *httptest.Server
@@ -95,7 +99,12 @@ var _ = BeforeSuite(func() {
 	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme.Scheme})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(k8sClient).NotTo(BeNil())
+})
 
+var _ = BeforeEach(func() {
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "operator-"}}
+	Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+	lockNamespace = ns.Name
 	By("starting fake Trino Gateway")
 	fakeGateway = fakes.NewGateway()
 	fakeGatewayServer = httptest.NewServer(fakeGateway)
@@ -106,12 +115,15 @@ var _ = BeforeSuite(func() {
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  scheme.Scheme,
 		Metrics: metricsserver.Options{BindAddress: "0"},
+		// Each spec starts a fresh manager in the same process; metrics are disabled.
+		Controller: config.Controller{SkipNameValidation: new(true)},
 	})
 	Expect(err).NotTo(HaveOccurred())
 
 	svc := maintenance.NewService(gatewayClient, trino.NewHTTPClient(nil))
 	err = (&TrinoMaintenanceReconciler{
 		Client:          mgr.GetClient(),
+		LockNamespace:   lockNamespace,
 		Recorder:        mgr.GetEventRecorder("trino-maintenance-operator"),
 		Maintenance:     svc,
 		WaitingInterval: waitingInterval,
@@ -119,19 +131,20 @@ var _ = BeforeSuite(func() {
 	}).SetupWithManager(mgr)
 	Expect(err).NotTo(HaveOccurred())
 
-	go func() {
-		defer GinkgoRecover()
-		Expect(mgr.Start(ctx)).To(Succeed())
-	}()
-	Expect(mgr.GetCache().WaitForCacheSync(ctx)).To(BeTrue())
+	run, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(run) }()
+	DeferCleanup(func() {
+		stop()
+		Expect(<-done).To(Succeed())
+		fakeGatewayServer.Close()
+	})
+	Expect(mgr.GetCache().WaitForCacheSync(run)).To(BeTrue())
 })
 
 var _ = AfterSuite(func() {
 	By("tearing down the test environment")
 	cancel()
-	if fakeGatewayServer != nil {
-		fakeGatewayServer.Close()
-	}
 })
 
 // newCoordinator starts a fake coordinator for the given cluster and returns its URL.
