@@ -1,12 +1,35 @@
 # Trino Maintenance Operator
 
-Drain one Trino coordinator at a time per Gateway for Argo CD upgrades. Two CRDs, one Go controller,
-no workload restarts or Git rollback performed by the operator.
+Drain one Trino coordinator at a time per Gateway. Two CRDs, one Go controller, and a Kubernetes
+Job client in the same image. The controller has no dependency on a GitOps API. It never restarts
+Pods, manages workloads, changes releases or rolls back Git. The experimental
+[Argo CD Sync Jobs](integrations/argocd/README.md) use no Lua or shared Argo CD configuration.
 
-```
-PreSync: find routes by coordinator URL -> lock Gateway and save flags -> turn those routes OFF -> verify idle
-Sync:    Argo rolls out the workload and waits for it to become healthy
-PostSync: check coordinator -> restore original flags -> observe restored routes healthy -> unlock
+**Release blocker:** in the v3.4.3 acceptance test Argo CD reported success before a replacement
+Resume Job failed. Do not rely on these hooks for production rollouts until the regression is resolved.
+
+```mermaid
+sequenceDiagram
+    participant A as Deployment system
+    participant J as Job client
+    participant K as Kubernetes API
+    participant O as Operator
+    participant T as Gateway / Trino
+    A->>J: Drain Job
+    J->>K: Create or observe immutable Drain
+    O->>K: Reserve Gateway and save flags
+    O->>T: Deactivate, observe OFF, verify idle
+    O->>K: Drained
+    K-->>J: Matching UID and status
+    J-->>A: Job Complete
+    A->>A: Roll out coordinator and workers, wait for readiness
+    A->>J: Resume Job
+    J->>K: Resume referencing the exact Drain UID
+    O->>K: Check ownership and invalidate checkpoint
+    O->>T: Restore original routes and verify health
+    O->>K: Release matching window and report Completed
+    K-->>J: Matching activation receipt
+    J-->>A: Job Complete
 ```
 
 ## What makes an upgrade safe?
@@ -22,11 +45,11 @@ PostSync: check coordinator -> restore original flags -> observe restored routes
   No query text, SQL polling, Prometheus server or Kubernetes replica counts are involved.
 - **Ownership**: the operator creates `ConfigMap/trino-maintenance-window` in its own namespace.
   An atomic create/update reserves the whole Gateway, including across workload namespaces.
-  The slot stays reserved throughout the rollout, even if PreSync is replaced or the
+  The slot stays reserved throughout the rollout, even if the Drain Job is replaced or the
   operator restarts. A pending Resume from a previous window cannot reopen the backend. A stale
   controller status update cannot complete a replacement hook. The standard manager Lease is only
   for leader election. Never run independent managers against the same Gateway.
-- **Recovery**: if the rollout fails, PostSync does not run. Fix the workload and sync the same
+- **Recovery**: if the rollout fails, the Resume wave does not run. Fix the workload and sync the same
   Application. The same registered backend, still OFF, can reuse its durable, previously verified
   idle checkpoint if the broken coordinator is unreachable or returns 502/503/504. A non-idle,
   malformed or unauthorized scrape invalidates it. The controller clears the checkpoint *before* attempting activation,
@@ -35,7 +58,7 @@ PostSync: check coordinator -> restore original flags -> observe restored routes
 ### Operating contract
 
 All new query traffic must enter via this Gateway, and the operator must be the only writer of
-backend activation during maintenance. Use full Argo syncs with the health customization installed:
+backend activation during maintenance. Use one deployment writer per physical cluster and full Argo syncs:
 selective resource syncs skip hooks. Do not delete or edit route membership, backend identity or the lock during
 a rollout. Register one `TrinoCluster` per physical coordinator; two CRs pointing to the same URL
 block admission rather than risking an update of the wrong workload. All Gateway registrations for that coordinator
@@ -87,10 +110,55 @@ helm install tmo charts/trino-maintenance-operator -n trino-operator-system --cr
   --set gateway.url=https://gateway.example.com --set gateway.credentialsSecret.name=gateway-auth
 ```
 
-Gateway credentials come from `username`/`password` or `token` in a Secret in the **release
-namespace**. Gateway URL is required. Replicas share leader election (enabled by default).
-Poll/wait intervals default to 5s/15s. A private CA can be mounted with `extraVolumeMounts`/`extraVolumes`.
-Kustomize deployment is also available (`make install`, `make deploy IMG=...`; configure `GATEWAY_URL` first).
+Gateway URL is required. Replicas share leader election (enabled by default).
+Poll/wait intervals default to 5s/15s. Kustomize defaults to anonymous HTTP. To enable authentication,
+customize and enable `config/default/credentials_patch.yaml` in `config/default/kustomization.yaml`.
+
+### Authentication and rotation
+
+Configure credentials in the **operator** chart only, not the workload chart. Both Secrets must
+already exist in the operator release namespace. Use different Secrets and different service identities:
+
+```yaml
+gateway:
+  url: https://trino-gateway.example.com
+  credentialsSecret:
+    name: trino-gateway-auth
+coordinator:
+  credentialsSecret:
+    name: trino-maintenance-auth
+  allowedURLs:
+    - https://trino-general.example.com
+    - https://trino-etl.example.com
+```
+
+| Manager volume (read-only) | Secret keys | Scope |
+|---|---|---|
+| `/etc/credentials/gateway` | `username` and `password`, **or** `token` | One Gateway |
+| `/etc/credentials/coordinator` | `username` and `password` | Shared by all coordinators, only `GET /metrics` and `GET /v1/info` |
+
+Empty `credentialsSecret.name` disables authentication independently for each client. Leave
+`coordinator.allowedURLs` empty when anonymous. When authenticated, explicitly list every trusted
+coordinator HTTPS base URL, including port and any base path. Only trailing slashes are ignored.
+A TrinoCluster or Gateway entry cannot add a trusted credential destination. Keep control of this
+list, DNS, certificate issuance and Gateway registrations with the platform team. No redirects
+are followed. TLS verification is always enabled. For private roots, mount a CA bundle via
+`extraVolumes` and `extraVolumeMounts` and set `SSL_CERT_FILE` in `extraEnv` to its path.
+
+Never pass passwords or tokens as Helm values, flags or environment variables. Only directory
+paths and trusted URLs are passed to the manager. No Secret API permissions are needed by either
+ServiceAccount; kubelet mounts the volumes. Jobs never receive either volume.
+
+Update the keys of each Secret together. Use nonempty values without trailing newlines, no colon
+in a Basic username, and no whitespace in a bearer token. Keep only one authentication scheme
+per Secret. No `subPath`: the manager opens one kubelet `..data` generation per request, so rotations
+do not require a process restart or mix Basic credentials across generations. Changes propagate
+eventually and at different times on different nodes. Allow an overlap before revoking old credentials.
+A missing Secret blocks Pod startup. Invalid initial data prevents manager startup. Later read errors
+or invalid data prevent the request; no cached or anonymous fallback. Correct the projection and
+retry failed operations with a new request. A denied scrape is not evidence of idleness or an outage.
+
+### Registration
 
 ```yaml
 apiVersion: trino.example.io/v1alpha1
@@ -102,10 +170,8 @@ spec:
 ```
 
 `TrinoCluster` lives with the workload. Its coordinator URL is immutable.
-Optional `coordinator.credentialsSecret.name` uses
-`username`/`password` for Basic auth; use HTTPS. By default the operator cannot read **any** Secrets
-from the API. For this option grant its ServiceAccount a RoleBinding in the backend namespace to a
-Role with `apiGroups: [""]`, `resources: [secrets]`, `resourceNames: [<that-secret>]`, `verbs: [get]`.
+The HTTP examples here are anonymous only. Authenticated registrations must match the HTTPS
+addresses in the operator configuration and the corresponding Gateway routes.
 
 **Multiple groups:** the mapping is in the Gateway registrations, not in another CR:
 
@@ -124,20 +190,15 @@ an unsuccessful rollout keeps the Gateway reserved. Resume restores only previou
 If the set of routes to the target changes mid-window the request
 fails rather than guessing. The operator does not repoint OAuth or other routes to another coordinator.
 
-This is the pre-release `v1alpha1` API. If upgrading an older installation, finish all old windows
-and stop syncs and the old controller first. Update the CRDs **before** installing the new controller
-(Helm does not upgrade `crds/`). Old lock state cannot be carried over automatically.
-
 ## Operate
 
-See [the Argo integration guide](integrations/argocd/README.md) for the mandatory health check and
-registration-only first sync. The temporary requests have immutable `spec.clusterName` and `spec.action`
-(`Drain` or `Resume`). Use stable hook names and `<clusterName>-resume` for the matching Resume.
+See [the integration guide](integrations/argocd/README.md) for bootstrap, the Job protocol, Git-driven
+restarts and recovery. Jobs are not owners of their requests.
 
 ```sh
 kubectl --context "${CTX:?}" get trinomaintenances -A -o wide
 kubectl --context "${CTX:?}" -n trino-operator-system get configmap trino-maintenance-window -o yaml
-kubectl --context "${CTX:?}" -n trino describe trinomaintenance general-1-drain
+kubectl --context "${CTX:?}" -n trino logs job/general-1-maintenance-drain
 ```
 
 `Waiting` means a different Drain owns the Gateway. `Draining` and
@@ -151,10 +212,10 @@ If the **operator** is broken, use the [manual handover](integrations/argocd/REA
 
 | Command | Scope |
 | --- | --- |
-| `make test` | Go clients, decisions and Lua health, in a container with no network |
+| `make test` | Job protocol, Go clients, decisions and deprecated Lua check, in a container with no network |
 | `make helm-lint` | Render both bootstrap and protected charts in a container |
 | `make test-controller` | Controller regressions, CRDs and API concurrency on a new Testcontainers K3s |
-| `make e2e-argocd` | Real Argo CD Core and operator in K3s. Three Applications upgrade fake backends; the first fails, is repaired and unblocks the other two |
+| `make e2e-argocd` | Argo CD Core v3.4.3 on K3s, three Applications, separate fake coordinator and worker Deployments, failed rollout, recovery and repeated sync |
 | `make e2e-trino` | Real Gateway 22, PostgreSQL and two single-node Trino 481 servers, no Kubernetes. The production Drain service waits for a slow SQL query while a new query goes to its peer |
 
 Only a local Linux-container Docker engine, Compose v2 and `make` are required. If the local

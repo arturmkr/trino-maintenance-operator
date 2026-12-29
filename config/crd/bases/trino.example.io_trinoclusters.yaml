@@ -51,24 +51,6 @@ spec:
               coordinator:
                 description: coordinator describes how to reach the Trino coordinator.
                 properties:
-                  credentialsSecret:
-                    description: |-
-                      credentialsSecret optionally references a Secret in the TrinoCluster namespace
-                      holding `username` and `password` keys used for HTTP basic authentication
-                      against the coordinator (/metrics is protected by the Trino authentication
-                      configuration). When omitted the operator only sends an X-Trino-User header.
-                    properties:
-                      name:
-                        default: ""
-                        description: |-
-                          Name of the referent.
-                          This field is effectively required, but due to backwards compatibility is
-                          allowed to be empty. Instances of this type with an empty value here are
-                          almost certainly wrong.
-                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
-                        type: string
-                    type: object
-                    x-kubernetes-map-type: atomic
                   url:
                     description: |-
                       url is the base URL of the coordinator HTTP endpoint,

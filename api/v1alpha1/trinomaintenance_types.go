@@ -62,6 +62,8 @@ func (p MaintenancePhase) IsTerminal() bool {
 // TrinoMaintenanceSpec defines the requested maintenance operation.
 // The spec is immutable: create a new TrinoMaintenance for a new operation.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
+// +kubebuilder:validation:XValidation:rule="has(self.drainUID) == (has(self.jobUID) && self.action == 'Resume')",message="a Job Resume must reference its Drain UID"
+// +kubebuilder:validation:XValidation:rule="!has(self.idleTimeoutSeconds) || self.action == 'Drain'",message="only Drain can set an idle timeout"
 type TrinoMaintenanceSpec struct {
 	// clusterName is the TrinoCluster (in the same namespace) to operate on.
 	// +kubebuilder:validation:MinLength=1
@@ -71,10 +73,31 @@ type TrinoMaintenanceSpec struct {
 	// action to perform.
 	// +required
 	Action MaintenanceAction `json:"action"`
+
+	// JobUID binds a request to one execution, across Pod replacements.
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	JobUID types.UID `json:"jobUID,omitempty"`
+
+	// DrainUID identifies the exact TrinoMaintenance authorized for this Job Resume.
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	DrainUID types.UID `json:"drainUID,omitempty"`
+
+	// IdleTimeoutSeconds bounds the wait for idle evidence after observing all routes OFF.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	IdleTimeoutSeconds int32 `json:"idleTimeoutSeconds,omitempty"`
 }
 
 // TrinoMaintenanceStatus defines the observed state of TrinoMaintenance.
 type TrinoMaintenanceStatus struct {
+	// OfflineSince starts the idle budget, excluding time queued for the Gateway.
+	// +optional
+	OfflineSince *metav1.Time `json:"offlineSince,omitempty"`
+
 	// phase is the coarse-grained progress of the operation.
 	// +optional
 	Phase MaintenancePhase `json:"phase,omitempty"`
@@ -119,8 +142,7 @@ type TrinoMaintenanceStatus struct {
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:printcolumn:name="Message",type=string,JSONPath=`.status.message`,priority=1
 
-// TrinoMaintenance is a request to drain or resume one Trino backend. It is a short-lived
-// resource: ArgoCD hooks (or humans) create it, the controller drives it to a terminal phase.
+// TrinoMaintenance is a durable request to drain or resume one Trino backend.
 type TrinoMaintenance struct {
 	metav1.TypeMeta `json:",inline"`
 

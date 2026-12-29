@@ -26,5 +26,5 @@ RUN CGO_ENABLED=0 go build -o /fixtures/manager/manager ./cmd && \
     touch /etc/tmo-isolated-runner
 
 FROM integration AS argo
-ADD https://raw.githubusercontent.com/argoproj/argo-cd/v3.3.2/manifests/core-install.yaml /fixtures/argocd-core.yaml
-RUN echo 'b7d4d583e2a79a19f190d8d9ed29b8dd9ed3b2c0b9017810b68703c391a2bf2f  /fixtures/argocd-core.yaml' | sha256sum -c -
+ADD https://raw.githubusercontent.com/argoproj/argo-cd/v3.4.3/manifests/core-install.yaml /fixtures/argocd-core.yaml
+RUN echo '77814b42f755e2998e51dc592d9b2034726690b74717cda9ea45e09adb451f1d  /fixtures/argocd-core.yaml' | sha256sum -c -

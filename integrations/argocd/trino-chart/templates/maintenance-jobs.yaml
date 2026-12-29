@@ -1,0 +1,67 @@
+{{- $m := .Values.maintenance }}
+{{- if and $m.enabled $m.hooksEnabled }}
+{{- $cluster := include "trino.maintenance.clusterName" . }}
+{{- if or (gt (len $cluster) 44) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $cluster)) }}
+{{- fail "maintenance cluster name must be a DNS label of at most 44 characters" }}
+{{- end }}
+{{- range $action := list "drain" "resume" }}
+{{- $timeout := int (index $m $action).jobTimeoutSeconds }}
+{{- if lt $timeout 1 }}{{ fail "jobTimeoutSeconds must be positive" }}{{ end }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $cluster }}-maintenance-{{ $action }}
+  namespace: {{ $.Release.Namespace }}
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/sync-wave: {{ ternary "-10" "10" (eq $action "drain") | quote }}
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  activeDeadlineSeconds: {{ $timeout }}
+  backoffLimit: 1
+  template:
+    spec:
+      serviceAccountName: {{ include "trino.maintenance.serviceAccount" $ }}
+      restartPolicy: Never
+      securityContext:
+        {{- toYaml $m.podSecurityContext | nindent 8 }}
+      {{- with $m.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: maintenance
+          image: {{ printf "%s:%s" (required "maintenance image repository is required" $m.image.repository) (required "maintenance image tag is required" $m.image.tag) | quote }}
+          imagePullPolicy: {{ $m.image.pullPolicy }}
+          args:
+            - {{ $action }}
+            - --cluster={{ $cluster }}
+            - --namespace={{ $.Release.Namespace }}
+            - --timeout={{ $timeout }}s
+            {{- if eq $action "drain" }}
+            - --idle-timeout={{ required "maintenance.drain.timeout is required" $m.drain.timeout }}
+            {{- end }}
+          env:
+            - name: JOB_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['batch.kubernetes.io/controller-uid']
+          securityContext:
+            {{- toYaml $m.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml $m.resources | nindent 12 }}
+      {{- with $m.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $m.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $m.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+{{- end }}

@@ -40,9 +40,8 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: |-
-          TrinoMaintenance is a request to drain or resume one Trino backend. It is a short-lived
-          resource: ArgoCD hooks (or humans) create it, the controller drives it to a terminal phase.
+        description: TrinoMaintenance is a durable request to drain or resume one
+          Trino backend.
         properties:
           apiVersion:
             description: |-
@@ -75,6 +74,21 @@ spec:
                   to operate on.
                 minLength: 1
                 type: string
+              drainUID:
+                description: DrainUID identifies the exact TrinoMaintenance authorized
+                  for this Job Resume.
+                minLength: 1
+                type: string
+              idleTimeoutSeconds:
+                description: IdleTimeoutSeconds bounds the wait for idle evidence
+                  after observing all routes OFF.
+                format: int32
+                minimum: 1
+                type: integer
+              jobUID:
+                description: JobUID binds a request to one execution, across Pod replacements.
+                minLength: 1
+                type: string
             required:
             - action
             - clusterName
@@ -82,6 +96,10 @@ spec:
             x-kubernetes-validations:
             - message: spec is immutable
               rule: self == oldSelf
+            - message: a Job Resume must reference its Drain UID
+              rule: has(self.drainUID) == (has(self.jobUID) && self.action == 'Resume')
+            - message: only Drain can set an idle timeout
+              rule: '!has(self.idleTimeoutSeconds) || self.action == ''Drain'''
           status:
             description: status defines the observed state of TrinoMaintenance
             properties:
@@ -159,6 +177,11 @@ spec:
                   status reflects.
                 format: int64
                 type: integer
+              offlineSince:
+                description: OfflineSince starts the idle budget, excluding time queued
+                  for the Gateway.
+                format: date-time
+                type: string
               phase:
                 description: phase is the coarse-grained progress of the operation.
                 enum:

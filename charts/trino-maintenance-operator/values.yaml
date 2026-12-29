@@ -14,7 +14,7 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
-# One Trino Gateway per operator deployment (v0.1).
+# Both Secrets are optional, in the operator release namespace. Use different Secrets.
 gateway:
   # Base URL of the Trino Gateway, e.g. https://trino-gateway.example.com. Required.
   url: ""
@@ -25,9 +25,13 @@ gateway:
   # All keys are optional; an empty name disables authentication.
   credentialsSecret:
     name: ""
-    # The Secret must live in the release namespace because it is injected into the
-    # operator Pod as environment variables. Leave empty or set to the release namespace.
-    namespace: ""
+
+coordinator:
+  # Shared Basic authentication for GET /metrics and GET /v1/info.
+  credentialsSecret:
+    name: ""
+  # Exact trusted HTTPS base URLs, required only when authentication is enabled.
+  allowedURLs: []
 
 operator:
   # How often a waiting Drain rechecks Gateway ownership.

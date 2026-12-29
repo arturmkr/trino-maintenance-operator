@@ -1,0 +1,62 @@
+{{- $m := .Values.maintenance }}
+{{- if and $m.enabled $m.hooksEnabled }}
+{{- $cluster := include "trino.maintenance.clusterName" . }}
+{{- $sa := include "trino.maintenance.serviceAccount" . }}
+{{- if or (eq $sa "default") (and (eq $sa $m.operatorServiceAccount.name) (eq .Release.Namespace $m.operatorServiceAccount.namespace)) }}
+{{- fail "use a dedicated maintenance client ServiceAccount" }}
+{{- end }}
+{{- if $m.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $sa }}
+  namespace: {{ .Release.Namespace }}
+  annotations: {argocd.argoproj.io/sync-wave: "-30"}
+{{- end }}
+{{- if $m.rbac.create }}
+{{- range $subject := list "client" "reader" }}
+{{- $name := printf "%s-maintenance-%s" $cluster $subject }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  annotations: {argocd.argoproj.io/sync-wave: "-30"}
+rules:
+  {{- if eq $subject "client" }}
+  - apiGroups: [trino.example.io]
+    resources: [trinomaintenances]
+    verbs: [create, get, watch]
+  {{- end }}
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get]
+    resourceNames:
+      - {{ $cluster }}-maintenance-drain
+      {{- if eq $subject "reader" }}
+      - {{ $cluster }}-maintenance-resume
+      {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  annotations: {argocd.argoproj.io/sync-wave: "-30"}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    {{- if eq $subject "client" }}
+    name: {{ $sa }}
+    namespace: {{ $.Release.Namespace }}
+    {{- else }}
+    name: {{ required "set maintenance.operatorServiceAccount.name" $m.operatorServiceAccount.name }}
+    namespace: {{ required "set maintenance.operatorServiceAccount.namespace" $m.operatorServiceAccount.namespace }}
+    {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

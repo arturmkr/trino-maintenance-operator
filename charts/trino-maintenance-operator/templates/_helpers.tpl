@@ -77,9 +77,26 @@ Validate gateway values
 {{- if not .Values.gateway.url }}
 {{- fail "gateway.url is required (base URL of the Trino Gateway)" }}
 {{- end }}
-{{- with .Values.gateway.credentialsSecret }}
-{{- if and .namespace (ne .namespace $.Release.Namespace) }}
-{{- fail (printf "gateway.credentialsSecret.namespace (%s) must equal the release namespace (%s): the Secret is injected into the operator Pod as environment variables" .namespace $.Release.Namespace) }}
+{{- range $role := list "gateway" "coordinator" }}
+{{- $secret := (index $.Values $role).credentialsSecret }}
+{{- if and $secret.namespace (ne $secret.namespace $.Release.Namespace) }}
+{{- fail (printf "%s credentials must be in the operator release namespace" $role) }}
+{{- end }}
+{{- end }}
+{{- $gw := .Values.gateway.credentialsSecret.name }}
+{{- $co := .Values.coordinator.credentialsSecret.name }}
+{{- if and $gw (eq $gw $co) }}
+{{- fail "Gateway and coordinator must use different credential Secrets" }}
+{{- end }}
+{{- if and $gw (not (hasPrefix "https://" .Values.gateway.url)) }}
+{{- fail "Gateway authentication requires HTTPS" }}
+{{- end }}
+{{- if ne (empty $co) (empty .Values.coordinator.allowedURLs) }}
+{{- fail "configure coordinator.credentialsSecret.name and coordinator.allowedURLs together" }}
+{{- end }}
+{{- range .Values.coordinator.allowedURLs }}
+{{- if not (hasPrefix "https://" .) }}
+{{- fail "coordinator authentication requires HTTPS" }}
 {{- end }}
 {{- end }}
 {{- end }}

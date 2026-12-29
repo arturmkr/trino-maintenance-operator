@@ -12,6 +12,12 @@ spec:
       valuesObject:
         testService: fake-trino-ID
         maintenance:
+          enabled: true
           hooksEnabled: HOOKS
+          image: {repository: example.com/operator, tag: e2e}
+          operatorServiceAccount: {namespace: tmo-system}
           coordinator: {url: "http://fake-trino-ID.trino-e2e.svc:8080"}
-  syncPolicy: {automated: {}}
+  syncPolicy:
+    automated: {}
+    # Surface a failed hook immediately. Recovery starts a new full operation.
+    retry: {limit: 0}

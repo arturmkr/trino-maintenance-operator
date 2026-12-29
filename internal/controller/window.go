@@ -33,14 +33,16 @@ import (
 const windowName = "trino-maintenance-window"
 
 type window struct {
-	Namespace         string              `json:"namespace"`
-	Name              string              `json:"name"`
-	ClusterName       string              `json:"clusterName"`
-	ClusterUID        types.UID           `json:"clusterUID"`
-	DrainUID          types.UID           `json:"drainUID"`
-	PreviousResumeUID types.UID           `json:"previousResumeUID,omitempty"`
-	VerifiedOffline   bool                `json:"verifiedOffline,omitempty"`
-	Routes            []maintenance.Route `json:"routes"`
+	Namespace            string              `json:"namespace"`
+	Name                 string              `json:"name"`
+	ClusterName          string              `json:"clusterName"`
+	ClusterUID           types.UID           `json:"clusterUID"`
+	DrainUID             types.UID           `json:"drainUID"`
+	DrainJobUID          types.UID           `json:"drainJobUID,omitempty"`
+	PreviousResumeJobUID types.UID           `json:"previousResumeJobUID,omitempty"`
+	PreviousResumeUID    types.UID           `json:"previousResumeUID,omitempty"`
+	VerifiedOffline      bool                `json:"verifiedOffline,omitempty"`
+	Routes               []maintenance.Route `json:"routes"`
 }
 
 // The operator creates this object itself (not Helm/Argo). The owner and restore

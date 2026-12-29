@@ -1,4 +1,7 @@
 {{- if .Values.maintenance.enabled }}
+{{- if ne .Values.maintenance.integration "argocd" }}
+{{- fail "unsupported maintenance.integration: expected argocd" }}
+{{- end }}
 # Declares this Trino backend to trino-maintenance-operator. A regular (non-hook)
 # resource: it is created during the Sync phase and lives as long as the release.
 apiVersion: trino.example.io/v1alpha1
@@ -6,11 +9,9 @@ kind: TrinoCluster
 metadata:
   name: {{ include "trino.maintenance.clusterName" . }}
   namespace: {{ .Release.Namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-20"
 spec:
   coordinator:
-    url: {{ include "trino.maintenance.coordinatorUrl" . }}
-    {{- with .Values.maintenance.coordinator.credentialsSecret }}
-    credentialsSecret:
-      name: {{ . }}
-    {{- end }}
+    url: {{ include "trino.maintenance.coordinatorUrl" . | quote }}
 {{- end }}

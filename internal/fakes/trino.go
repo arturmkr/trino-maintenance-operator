@@ -22,7 +22,7 @@ type Coordinator struct {
 	version  string
 	// Down, when set, makes every request answer HTTP 503 (coordinator unreachable).
 	down bool
-	// Username/Password, when set, require HTTP basic auth on /metrics.
+	// Username/Password, when set, require HTTP Basic auth on both read endpoints.
 	Username, Password string
 }
 
@@ -70,15 +70,15 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "coordinator down", http.StatusServiceUnavailable)
 		return
 	}
+	if c.Username != "" {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != c.Username || p != c.Password {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+	}
 	switch r.URL.Path {
 	case "/metrics":
-		if c.Username != "" {
-			u, p, ok := r.BasicAuth()
-			if !ok || u != c.Username || p != c.Password {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-		}
 		w.Header().Set("Content-Type", "application/openmetrics-text; version=1.0.0; charset=utf-8")
 		var b strings.Builder
 		b.WriteString("# TYPE io_airlift_http_client_type_HttpClient_name_ForDiscoveryClient_CurrentResponseProcessTime_Min gauge\n")

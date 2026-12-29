@@ -19,6 +19,7 @@ package main
 import (
 	"crypto/tls"
 	"flag"
+	"log/slog"
 	"net/http"
 	"os"
 	"time"
@@ -40,19 +41,10 @@ import (
 	trinov1alpha1 "github.com/arturmkr/trino-maintenance-operator/api/v1alpha1"
 	"github.com/arturmkr/trino-maintenance-operator/internal/controller"
 	"github.com/arturmkr/trino-maintenance-operator/internal/gateway"
+	"github.com/arturmkr/trino-maintenance-operator/internal/jobclient"
 	"github.com/arturmkr/trino-maintenance-operator/internal/maintenance"
 	"github.com/arturmkr/trino-maintenance-operator/internal/trino"
 	// +kubebuilder:scaffold:imports
-)
-
-// Environment variables carrying the Trino Gateway configuration. Credentials are
-// only accepted from the environment (populated from a Secret by the Helm chart)
-// so they never appear on the command line.
-const (
-	envGatewayURL      = "GATEWAY_URL"
-	envGatewayUsername = "GATEWAY_USERNAME"
-	envGatewayPassword = "GATEWAY_PASSWORD"
-	envGatewayToken    = "GATEWAY_TOKEN"
 )
 
 var (
@@ -67,8 +59,24 @@ func init() {
 	// +kubebuilder:scaffold:scheme
 }
 
-// nolint:gocyclo
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "drain", "resume":
+			if err := jobclient.Command(ctrl.SetupSignalHandler(), scheme, os.Args[1:]); err != nil {
+				slog.Error("Maintenance request failed", "error", err)
+				os.Exit(1)
+			}
+			return
+		case "manager":
+			os.Args = append(os.Args[:1], os.Args[2:]...)
+		}
+	}
+	manager()
+}
+
+// nolint:gocyclo
+func manager() {
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
@@ -78,10 +86,17 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
-	var gatewayURL string
+	var gatewayURL, gatewayDir, coordinatorDir string
+	var allowedCoordinators []string
 	var waitingInterval, pollInterval, httpTimeout time.Duration
-	flag.StringVar(&gatewayURL, "gateway-url", os.Getenv(envGatewayURL),
+	flag.StringVar(&gatewayURL, "gateway-url", os.Getenv("GATEWAY_URL"),
 		"Base URL of the Trino Gateway, e.g. https://trino-gateway.example.com (env GATEWAY_URL). Required.")
+	flag.StringVar(&gatewayDir, "gateway-credentials-dir", "", "Gateway Secret volume directory")
+	flag.StringVar(&coordinatorDir, "coordinator-credentials-dir", "", "Shared coordinator Secret volume directory")
+	flag.Func("allowed-coordinator-url", "Trusted coordinator HTTPS base URL (repeatable)", func(s string) error {
+		allowedCoordinators = append(allowedCoordinators, s)
+		return nil
+	})
 	flag.DurationVar(&waitingInterval, "waiting-interval", 15*time.Second,
 		"How often a waiting Drain rechecks Gateway ownership.")
 	flag.DurationVar(&pollInterval, "poll-interval", 5*time.Second,
@@ -123,20 +138,18 @@ func main() {
 		setupLog.Error(nil, "HTTP timeout must be positive")
 		os.Exit(1)
 	}
-	httpClient := &http.Client{Timeout: httpTimeout, CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}}
-	gatewayClient, err := gateway.NewHTTPClient(gatewayURL, gateway.Credentials{
-		Username: os.Getenv(envGatewayUsername),
-		Password: os.Getenv(envGatewayPassword),
-		Token:    os.Getenv(envGatewayToken),
-	}, gateway.WithHTTPClient(httpClient))
+	httpClient := &http.Client{Timeout: httpTimeout}
+	gatewayClient, err := gateway.NewHTTPClient(gatewayURL, gatewayDir, gateway.WithHTTPClient(httpClient))
 	if err != nil {
 		setupLog.Error(err, "Invalid Trino Gateway configuration")
 		os.Exit(1)
 	}
-	setupLog.Info("Configured Trino Gateway", "url", gatewayURL,
-		"basicAuth", os.Getenv(envGatewayUsername) != "", "bearerToken", os.Getenv(envGatewayToken) != "")
+	trinoClient, err := trino.NewHTTPClient(httpClient, coordinatorDir, allowedCoordinators)
+	if err != nil {
+		setupLog.Error(err, "Invalid coordinator authentication configuration")
+		os.Exit(1)
+	}
+	setupLog.Info("Configured HTTP clients", "gatewayAuth", gatewayDir != "", "coordinatorAuth", coordinatorDir != "")
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -234,7 +247,7 @@ func main() {
 		Client:          mgr.GetClient(),
 		LockNamespace:   os.Getenv("POD_NAMESPACE"),
 		Recorder:        mgr.GetEventRecorder("trino-maintenance-operator"),
-		Maintenance:     maintenance.NewService(gatewayClient, trino.NewHTTPClient(httpClient)),
+		Maintenance:     maintenance.NewService(gatewayClient, trinoClient),
 		WaitingInterval: waitingInterval,
 		PollInterval:    pollInterval,
 	}).SetupWithManager(mgr); err != nil {

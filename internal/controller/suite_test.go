@@ -108,7 +108,7 @@ var _ = BeforeEach(func() {
 	By("starting fake Trino Gateway")
 	fakeGateway = fakes.NewGateway()
 	fakeGatewayServer = httptest.NewServer(fakeGateway)
-	gatewayClient, err := gateway.NewHTTPClient(fakeGatewayServer.URL, gateway.Credentials{})
+	gatewayClient, err := gateway.NewHTTPClient(fakeGatewayServer.URL, "")
 	Expect(err).NotTo(HaveOccurred())
 
 	By("starting the controller manager")
@@ -120,7 +120,9 @@ var _ = BeforeEach(func() {
 	})
 	Expect(err).NotTo(HaveOccurred())
 
-	svc := maintenance.NewService(gatewayClient, trino.NewHTTPClient(nil))
+	trinoClient, err := trino.NewHTTPClient(nil, "", nil)
+	Expect(err).NotTo(HaveOccurred())
+	svc := maintenance.NewService(gatewayClient, trinoClient)
 	err = (&TrinoMaintenanceReconciler{
 		Client:          mgr.GetClient(),
 		LockNamespace:   lockNamespace,

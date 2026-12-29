@@ -17,7 +17,6 @@ limitations under the License.
 package v1alpha1
 
 import (
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
@@ -30,13 +29,6 @@ type CoordinatorSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="coordinator URL is immutable"
 	// +required
 	URL string `json:"url"`
-
-	// credentialsSecret optionally references a Secret in the TrinoCluster namespace
-	// holding `username` and `password` keys used for HTTP basic authentication
-	// against the coordinator (/metrics is protected by the Trino authentication
-	// configuration). When omitted the operator only sends an X-Trino-User header.
-	// +optional
-	CredentialsSecret *corev1.LocalObjectReference `json:"credentialsSecret,omitempty"`
 }
 
 // TrinoClusterSpec defines the desired state of TrinoCluster

@@ -13,7 +13,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
+
+	"github.com/arturmkr/trino-maintenance-operator/internal/credentials"
 )
 
 // DefaultUser is sent as X-Trino-User when no credentials are configured.
@@ -23,11 +24,9 @@ const DefaultUser = "trino-maintenance-operator"
 // ErrUnavailable denotes an unreachable coordinator, not a malformed scrape or denied credentials.
 var ErrUnavailable = errors.New("coordinator unavailable")
 
-// Coordinator identifies one coordinator and how to authenticate against it.
+// Coordinator identifies one registered endpoint.
 type Coordinator struct {
-	URL      string
-	Username string
-	Password string
+	URL string
 }
 
 // QueryStats are the query counters relevant for draining.
@@ -63,15 +62,17 @@ type Client interface {
 
 // HTTPClient talks to coordinators over HTTP.
 type HTTPClient struct {
-	http *http.Client
+	http  *http.Client
+	creds credentials.Source
 }
 
-// NewHTTPClient returns a client; a nil http.Client selects a 15s-timeout default.
-func NewHTTPClient(hc *http.Client) *HTTPClient {
-	if hc == nil {
-		hc = &http.Client{Timeout: 15 * time.Second}
+// NewHTTPClient uses one shared identity for the operator's trusted coordinators.
+func NewHTTPClient(hc *http.Client, credentialsDir string, allowed []string) (*HTTPClient, error) {
+	creds, err := credentials.Coordinator(credentialsDir, allowed)
+	if err != nil {
+		return nil, err
 	}
-	return &HTTPClient{http: hc}
+	return &HTTPClient{http: credentials.HTTPClient(hc), creds: creds}, nil
 }
 
 func (h *HTTPClient) QueryStats(ctx context.Context, c Coordinator) (QueryStats, error) {
@@ -94,7 +95,7 @@ func (h *HTTPClient) Info(ctx context.Context, c Coordinator) (Info, error) {
 		Starting *bool `json:"starting"`
 	}
 	if err := json.NewDecoder(body).Decode(&wire); err != nil {
-		return Info{}, fmt.Errorf("decoding /v1/info from %s: %w", c.URL, err)
+		return Info{}, errors.New("invalid coordinator /v1/info response")
 	}
 	if wire.Starting == nil {
 		return Info{}, fmt.Errorf("coordinator %s did not report startup state", c.URL)
@@ -104,33 +105,29 @@ func (h *HTTPClient) Info(ctx context.Context, c Coordinator) (Info, error) {
 }
 
 func (h *HTTPClient) get(ctx context.Context, c Coordinator, path, accept string) (io.ReadCloser, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.URL, "/")+path, nil)
+	req, err := h.creds.Request(ctx, http.MethodGet, c.URL, path, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", accept)
-	if c.Username != "" {
-		req.SetBasicAuth(c.Username, c.Password)
-		req.Header.Set("X-Trino-User", c.Username)
-	} else {
+	if req.Header.Get("Authorization") == "" {
 		req.Header.Set("X-Trino-User", DefaultUser)
 	}
 	resp, err := h.http.Do(req)
 	if err != nil {
 		var network *net.OpError
 		if errors.As(err, &network) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+			return nil, ErrUnavailable
 		}
-		return nil, fmt.Errorf("calling coordinator %s%s: %w", c.URL, path, err)
+		return nil, fmt.Errorf("coordinator %s HTTP request failed", path)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		_ = resp.Body.Close()
 		switch resp.StatusCode {
 		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 			return nil, fmt.Errorf("%w: HTTP %d", ErrUnavailable, resp.StatusCode)
 		}
-		return nil, fmt.Errorf("coordinator %s%s returned HTTP %d: %s", c.URL, path, resp.StatusCode, strings.TrimSpace(string(data)))
+		return nil, fmt.Errorf("coordinator %s returned HTTP %d", path, resp.StatusCode)
 	}
 	return resp.Body, nil
 }
@@ -188,7 +185,7 @@ func ParseQueryStats(r io.Reader) (QueryStats, error) {
 		*dst, seen[name] = n, true
 	}
 	if err := scanner.Err(); err != nil {
-		return QueryStats{}, fmt.Errorf("reading metrics: %w", err)
+		return QueryStats{}, errors.New("could not read coordinator metrics")
 	}
 	for name := range want {
 		if !seen[name] {

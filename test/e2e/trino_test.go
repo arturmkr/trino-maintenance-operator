@@ -37,9 +37,10 @@ func TestRealTrinoDrain(t *testing.T) {
 	require.NoError(t, err)
 	gwURL, err := gw.ConnectionString(ctx)
 	require.NoError(t, err)
-	gwClient, err := gateway.NewHTTPClient(gwURL, gateway.Credentials{})
+	gwClient, err := gateway.NewHTTPClient(gwURL, "")
 	require.NoError(t, err)
-	trinoClient := trino.NewHTTPClient(nil)
+	trinoClient, err := trino.NewHTTPClient(nil, "", nil)
+	require.NoError(t, err)
 	service := maintenance.NewService(gwClient, trinoClient)
 
 	const identitySQL = "SELECT node_id FROM system.runtime.nodes WHERE coordinator"

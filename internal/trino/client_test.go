@@ -8,8 +8,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/arturmkr/trino-maintenance-operator/internal/fakes"
 	"github.com/arturmkr/trino-maintenance-operator/internal/trino"
+	"github.com/arturmkr/trino-maintenance-operator/test/volumetest"
 )
 
 func TestParseQueryStats(t *testing.T) {
@@ -85,7 +88,8 @@ func TestHTTPClient_AgainstFakeCoordinator(t *testing.T) {
 	fc.SetQueries(3, 1)
 	srv := httptest.NewServer(fc)
 	t.Cleanup(srv.Close)
-	c := trino.NewHTTPClient(nil)
+	c, err := trino.NewHTTPClient(nil, "", nil)
+	require.NoError(t, err)
 	coord := trino.Coordinator{URL: srv.URL + "/"}
 	ctx := context.Background()
 
@@ -124,7 +128,9 @@ func TestReadableBadMetricsAreNotAnOutage(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(code)
 		}))
-		_, err := trino.NewHTTPClient(nil).QueryStats(t.Context(), trino.Coordinator{URL: srv.URL})
+		c, err := trino.NewHTTPClient(nil, "", nil)
+		require.NoError(t, err)
+		_, err = c.QueryStats(t.Context(), trino.Coordinator{URL: srv.URL})
 		srv.Close()
 		if err == nil || errors.Is(err, trino.ErrUnavailable) {
 			t.Fatalf("HTTP %d with no metrics must not authorize checkpoint recovery: %v", code, err)
@@ -135,14 +141,15 @@ func TestReadableBadMetricsAreNotAnOutage(t *testing.T) {
 func TestHTTPClient_Auth(t *testing.T) {
 	var user, pass, trinoUser string
 	var hasBasic bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, hasBasic = r.BasicAuth()
 		trinoUser = r.Header.Get("X-Trino-User")
 		_, _ = w.Write([]byte("trino_execution_name_QueryManager_RunningQueries 0\ntrino_execution_name_QueryManager_QueuedQueries 0\n" +
 			"trino_execution_name_QueryManager_SubmittedQueries 1\ntrino_execution_name_QueryManager_CompletedQueries 1\n"))
 	}))
 	t.Cleanup(srv.Close)
-	c := trino.NewHTTPClient(nil)
+	c, err := trino.NewHTTPClient(srv.Client(), "", nil)
+	require.NoError(t, err)
 
 	if _, err := c.QueryStats(context.Background(), trino.Coordinator{URL: srv.URL}); err != nil {
 		t.Fatal(err)
@@ -151,10 +158,51 @@ func TestHTTPClient_Auth(t *testing.T) {
 		t.Fatalf("without credentials: basic=%v X-Trino-User=%q", hasBasic, trinoUser)
 	}
 
-	if _, err := c.QueryStats(context.Background(), trino.Coordinator{URL: srv.URL, Username: "ops", Password: "pw"}); err != nil {
+	dir := t.TempDir()
+	volumetest.Project(t, dir, map[string]string{"username": "ops", "password": "pw"})
+	c, err = trino.NewHTTPClient(srv.Client(), dir, []string{srv.URL})
+	require.NoError(t, err)
+	if _, err := c.QueryStats(context.Background(), trino.Coordinator{URL: srv.URL}); err != nil {
 		t.Fatal(err)
 	}
 	if !hasBasic || user != "ops" || pass != "pw" || trinoUser != "ops" {
-		t.Fatalf("with credentials: basic=%v user=%q pass=%q X-Trino-User=%q", hasBasic, user, pass, trinoUser)
+		t.Fatal("wrong coordinator identity")
 	}
+}
+
+func TestCoordinatorTrustBoundary(t *testing.T) {
+	dir := t.TempDir()
+	volumetest.Project(t, dir, map[string]string{"username": "ops", "password": "private-password"})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/metrics":
+			http.Redirect(w, r, "/unexpected", http.StatusTemporaryRedirect)
+		case "/v1/info":
+			http.Error(w, "private-password", http.StatusUnauthorized)
+		default:
+			t.Error("unexpected request outside trusted endpoint")
+		}
+	}))
+	defer srv.Close()
+	_, err := trino.NewHTTPClient(nil, dir, nil)
+	require.Error(t, err)
+	_, err = trino.NewHTTPClient(nil, dir, []string{"http://insecure"})
+	require.Error(t, err)
+	untrusted, err := trino.NewHTTPClient(nil, dir, []string{srv.URL})
+	require.NoError(t, err)
+	_, err = untrusted.Info(t.Context(), trino.Coordinator{URL: srv.URL})
+	require.Error(t, err, "untrusted TLS certificate")
+	require.NotErrorIs(t, err, trino.ErrUnavailable)
+	c, err := trino.NewHTTPClient(srv.Client(), dir, []string{srv.URL})
+	require.NoError(t, err)
+	for _, base := range []string{srv.URL + "/other", srv.URL + "?q=1", "https://other.example", "http://insecure"} {
+		_, err = c.Info(t.Context(), trino.Coordinator{URL: base})
+		require.ErrorContains(t, err, "untrusted")
+		require.NotErrorIs(t, err, trino.ErrUnavailable)
+	}
+	_, err = c.Info(t.Context(), trino.Coordinator{URL: srv.URL})
+	require.ErrorContains(t, err, "401")
+	require.NotContains(t, err.Error(), "private-password")
+	_, err = c.QueryStats(t.Context(), trino.Coordinator{URL: srv.URL})
+	require.ErrorContains(t, err, "307")
 }

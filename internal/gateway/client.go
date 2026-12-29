@@ -13,7 +13,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
+
+	"github.com/arturmkr/trino-maintenance-operator/internal/credentials"
 )
 
 // Backend is one Gateway route. Several routes can have the same ProxyTo.
@@ -32,30 +33,19 @@ type Client interface {
 	SetActive(ctx context.Context, backend Backend, active bool) error
 }
 
-// Credentials authenticate API calls. Username/Password use HTTP basic auth
-// (Trino Gateway form/basic authentication with a preset user holding the API
-// privilege); Token is sent as a bearer token (JWT authentication).
-// Empty credentials disable authentication.
-type Credentials struct {
-	Username string
-	Password string
-	Token    string
-}
-
 // Error is returned for non-2xx gateway responses.
 type Error struct {
 	StatusCode int
-	Body       string
 }
 
 func (e *Error) Error() string {
-	return fmt.Sprintf("trino gateway returned HTTP %d: %s", e.StatusCode, strings.TrimSpace(e.Body))
+	return fmt.Sprintf("trino gateway returned HTTP %d", e.StatusCode)
 }
 
 // HTTPClient talks to a Trino Gateway over HTTP.
 type HTTPClient struct {
 	baseURL string
-	creds   Credentials
+	creds   credentials.Source
 	http    *http.Client
 }
 
@@ -66,19 +56,16 @@ type Option func(*HTTPClient)
 func WithHTTPClient(c *http.Client) Option { return func(h *HTTPClient) { h.http = c } }
 
 // NewHTTPClient creates a client for the gateway at baseURL (scheme + host[:port]).
-func NewHTTPClient(baseURL string, creds Credentials, opts ...Option) (*HTTPClient, error) {
-	u, err := url.Parse(baseURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
-		return nil, fmt.Errorf("invalid trino gateway url %q", baseURL)
+func NewHTTPClient(baseURL, credentialsDir string, opts ...Option) (*HTTPClient, error) {
+	creds, err := credentials.Gateway(credentialsDir, baseURL)
+	if err != nil {
+		return nil, err
 	}
-	c := &HTTPClient{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		creds:   creds,
-		http:    &http.Client{Timeout: 15 * time.Second},
-	}
+	c := &HTTPClient{baseURL: baseURL, creds: creds}
 	for _, o := range opts {
 		o(c)
 	}
+	c.http = credentials.HTTPClient(c.http)
 	return c, nil
 }
 
@@ -97,7 +84,7 @@ func (c *HTTPClient) ListBackends(ctx context.Context) ([]Backend, error) {
 		}
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
-		return nil, fmt.Errorf("decoding trino gateway backend list: %w", err)
+		return nil, errors.New("invalid trino gateway backend list")
 	}
 	if result.Code != http.StatusOK || result.Data == nil {
 		return nil, fmt.Errorf("invalid Gateway backend snapshot (code %d)", result.Code)
@@ -137,7 +124,7 @@ func (c *HTTPClient) setEntityActive(ctx context.Context, expected Backend, acti
 	}
 	var configs []json.RawMessage
 	if err := json.Unmarshal(body, &configs); err != nil {
-		return fmt.Errorf("decoding Gateway configuration: %w", err)
+		return errors.New("invalid Gateway configuration")
 	}
 	var match json.RawMessage
 	var current bool
@@ -178,7 +165,7 @@ func (c *HTTPClient) setEntityActive(ctx context.Context, expected Backend, acti
 }
 
 func (c *HTTPClient) do(ctx context.Context, method, path string, body io.Reader) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+	req, err := c.creds.Request(ctx, method, c.baseURL, path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -186,23 +173,17 @@ func (c *HTTPClient) do(ctx context.Context, method, path string, body io.Reader
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	switch {
-	case c.creds.Token != "":
-		req.Header.Set("Authorization", "Bearer "+c.creds.Token)
-	case c.creds.Username != "":
-		req.SetBasicAuth(c.creds.Username, c.creds.Password)
-	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("calling trino gateway %s %s: %w", method, path, err)
+		return nil, errors.New("trino gateway HTTP request failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, &Error{StatusCode: resp.StatusCode}
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, fmt.Errorf("reading trino gateway response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, &Error{StatusCode: resp.StatusCode, Body: string(data)}
+		return nil, errors.New("could not read trino gateway response")
 	}
 	return data, nil
 }

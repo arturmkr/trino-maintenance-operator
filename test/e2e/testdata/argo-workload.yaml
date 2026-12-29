@@ -1,26 +1,30 @@
 # Added ONLY to the test Helm repository, never to a production chart.
+{{- range $suffix := list "" "-worker" }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ .Values.testService }}
+  name: {{ $.Values.testService }}{{ $suffix }}
 spec:
   replicas: 1
   strategy: {type: Recreate}
   progressDeadlineSeconds: 25
   selector:
-    matchLabels: {app: {{ .Values.testService }}}
+    matchLabels: {app: {{ $.Values.testService }}{{ $suffix }}}
   template:
     metadata:
-      labels: {app: {{ .Values.testService }}}
+      labels: {app: {{ $.Values.testService }}{{ $suffix }}}
     spec:
       containers:
-        - name: coordinator
+        - name: {{ ternary "coordinator" "worker" (eq $suffix "") }}
           image: example.com/trino-maintenance-fakebackend:e2e
-          args: [--mode=trino, --version={{ .Chart.Version }}]
+          args: [--mode=trino, --version={{ $.Chart.Version }}]
           readinessProbe:
+            periodSeconds: 1
             httpGet:
               port: 8080
-              path: {{ if and (eq .Release.Name "general-1") (eq .Chart.Version "0.2.0") }}/broken{{ else }}/v1/info{{ end }}
+              path: {{ if and (eq $suffix "-worker") (eq $.Release.Name "general-1") (eq $.Chart.Version "0.2.0") }}/broken{{ else }}/v1/info{{ end }}
+{{- end }}
 ---
 apiVersion: v1
 kind: Service

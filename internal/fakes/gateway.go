@@ -20,8 +20,9 @@ type Gateway struct {
 	// Username/Password, when set, require HTTP basic auth on every request.
 	Username, Password string
 	// Fail, when set, makes every request answer HTTP 503 (simulates an outage).
-	Fail  bool
-	calls []string
+	Fail      bool
+	failWrite string
+	calls     []string
 }
 
 // NewGateway creates a fake gateway pre-populated with backends.
@@ -96,6 +97,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	path := r.URL.Path
 	switch {
+	case path == "/fake/fault":
+		g.failWrite = r.URL.Query().Get("write")
+		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodPost && path == "/webapp/getAllBackends":
 		writeJSON(w, map[string]any{"code": 200, "data": g.list(false)})
 	case r.Method == http.MethodGet && (path == "/gateway/backend/all" || path == "/entity/GATEWAY_BACKEND"):
@@ -127,6 +131,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) setActive(w http.ResponseWriter, name string, active bool) {
+	if (active && g.failWrite == "activate") || (!active && g.failWrite == "deactivate") {
+		http.Error(w, "injected Gateway write failure", http.StatusServiceUnavailable)
+		return
+	}
 	b, ok := g.backends[name]
 	if !ok {
 		http.Error(w, "backend not found: "+name, http.StatusNotFound)

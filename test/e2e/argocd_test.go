@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	tc "github.com/testcontainers/testcontainers-go"
 	tcexec "github.com/testcontainers/testcontainers-go/exec"
+	authv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -31,6 +32,7 @@ import (
 
 	api "github.com/arturmkr/trino-maintenance-operator/api/v1alpha1"
 	"github.com/arturmkr/trino-maintenance-operator/internal/gateway"
+	"github.com/arturmkr/trino-maintenance-operator/internal/jobclient"
 	"github.com/arturmkr/trino-maintenance-operator/test/harness"
 )
 
@@ -65,6 +67,7 @@ func TestArgoUpgrade(t *testing.T) {
 		a.synced(id, "0.1.0")
 		a.queries(id, 3)
 	}
+	before := a.workloadPods()
 	a.version("1", "0.2.0")
 	a.waitHook("1-drain", "Draining", 3)
 	a.version("2", "0.2.0")
@@ -73,9 +76,14 @@ func TestArgoUpgrade(t *testing.T) {
 		a.waitHook(id+"-drain", "Waiting", 0)
 	}
 	a.serving("general-2", "general-3")
+	a.checkClientRBAC()
+	a.replaceDrainPod()
+	a.restartManager()
+	a.waitHook("1-drain", "Draining", 3)
 	for _, id := range []string{"1", "2", "3"} {
 		a.workload(id, "0.1.0")
 	}
+	require.Equal(t, before, a.workloadPods(), "neither Pod may be replaced while Drain is running")
 
 	a.queries("1", 0)
 	t.Log("first backend idle; waiting for Argo to report the broken rollout")
@@ -83,8 +91,14 @@ func TestArgoUpgrade(t *testing.T) {
 	a.waitApp("1", func(app *unstructured.Unstructured) bool {
 		return field(app, "status", "health", "status") == "Degraded"
 	})
-	_, err := a.hooks.Get(ctx, "general-1-resume", metav1.GetOptions{})
-	require.True(t, apierrors.IsNotFound(err), "Argo must withhold PostSync: %v", err)
+	// The coordinator is healthy; only the worker prevents wave +10.
+	a.deployment("fake-trino-1", "0.2.0", 1)
+	a.deployment("fake-trino-1-worker", "0.2.0", 0)
+	for workload, uid := range a.workloadPods() {
+		require.NotEqual(t, before[workload], uid, "%s should be replaced after Drain", workload)
+	}
+	_, err := a.kube.BatchV1().Jobs(ns).Get(ctx, "general-1-maintenance-resume", metav1.GetOptions{})
+	require.True(t, apierrors.IsNotFound(err), "Argo must withhold Resume: %v", err)
 	a.serving("general-2", "general-3")
 	for _, id := range []string{"2", "3"} {
 		a.workload(id, "0.1.0")
@@ -131,6 +145,153 @@ func TestArgoUpgrade(t *testing.T) {
 		a.waitHook(next+"-resume", "Completed", 0)
 	}
 	a.serving("general-1", "general-2", "general-3")
+	a.repeatSync()
+	a.failedHooks()
+}
+
+func (a *argoTest) workloadPods() map[string]types.UID {
+	result := map[string]types.UID{}
+	for _, name := range []string{"fake-trino-1", "fake-trino-1-worker"} {
+		list, err := a.kube.CoreV1().Pods(ns).List(a.ctx, metav1.ListOptions{LabelSelector: "app=" + name})
+		require.NoError(a.t, err)
+		require.Len(a.t, list.Items, 1)
+		result[name] = list.Items[0].UID
+	}
+	return result
+}
+
+func (a *argoTest) checkClientRBAC() {
+	for _, identity := range []struct{ namespace, name string }{
+		{"tmo-system", "tmo-trino-maintenance-operator"}, {ns, "general-1-maintenance"},
+	} {
+		for _, namespace := range []string{ns, "tmo-system"} {
+			for _, verb := range []string{"get", "list", "watch"} {
+				a.expectDenied(identity.namespace, identity.name, authv1.ResourceAttributes{
+					Namespace: namespace, Resource: "secrets", Verb: verb,
+				})
+			}
+		}
+	}
+	for _, rule := range []authv1.ResourceAttributes{
+		{Verb: "update", Resource: "configmaps", Name: "trino-maintenance-window", Namespace: "tmo-system"},
+		{Verb: "patch", Group: "apps", Resource: "deployments"},
+		{Verb: "delete", Group: "trino.example.io", Resource: "trinomaintenances"},
+		{Verb: "update", Group: "trino.example.io", Resource: "trinomaintenances", Subresource: "status"},
+		{Verb: "get", Group: "batch", Resource: "jobs", Name: "general-2-maintenance-drain"},
+	} {
+		if rule.Namespace == "" {
+			rule.Namespace = ns
+		}
+		a.expectDenied(ns, "general-1-maintenance", rule)
+	}
+}
+
+func (a *argoTest) expectDenied(namespace, name string, rule authv1.ResourceAttributes) {
+	review := &authv1.SubjectAccessReview{Spec: authv1.SubjectAccessReviewSpec{
+		User: "system:serviceaccount:" + namespace + ":" + name, ResourceAttributes: &rule,
+		Groups: []string{"system:authenticated", "system:serviceaccounts", "system:serviceaccounts:" + namespace},
+	}}
+	res, err := a.kube.AuthorizationV1().SubjectAccessReviews().Create(a.ctx, review, metav1.CreateOptions{})
+	require.NoError(a.t, err)
+	require.False(a.t, res.Status.Allowed, "excess permission for %s: %+v", name, rule)
+}
+
+func (a *argoTest) failedHooks() {
+	// Inject failures on writes only: the tests can still read actual routing.
+	for _, tc := range []struct{ version, write, hook, workload string }{
+		{"0.5.0", "deactivate", "drain", "0.4.0"},
+		{"0.6.0", "activate", "resume", "0.6.0"},
+	} {
+		a.t.Logf("failing %s must fail sync %s", tc.hook, tc.version)
+		a.fault(tc.write)
+		a.version("1", tc.version)
+		a.waitHook("1-"+tc.hook, "Failed", 0)
+		a.waitApp("1", func(app *unstructured.Unstructured) bool {
+			return field(app, "status", "operationState", "syncResult", "revision") == tc.version &&
+				slices.Contains([]string{"Failed", "Error"}, field(app, "status", "operationState", "phase"))
+		})
+		a.workload("1", tc.workload)
+	}
+	a.serving("general-2", "general-3")
+	a.fault("")
+	a.version("1", "0.7.0")
+	a.synced("1", "0.7.0")
+	a.serving("general-1", "general-2", "general-3")
+}
+
+func (a *argoTest) fault(write string) {
+	_, err := a.kube.CoreV1().Services(ns).ProxyGet("http", "fake-gateway", "8080", "fake/fault",
+		map[string]string{"write": write}).DoRaw(a.ctx)
+	require.NoError(a.t, err)
+}
+
+func (a *argoTest) replaceDrainPod() {
+	jobs := a.kube.BatchV1().Jobs(ns)
+	j, err := jobs.Get(a.ctx, "general-1-maintenance-drain", metav1.GetOptions{})
+	require.NoError(a.t, err)
+	pods := a.kube.CoreV1().Pods(ns)
+	opts := metav1.ListOptions{LabelSelector: "batch.kubernetes.io/controller-uid=" + string(j.UID)}
+	list, err := pods.List(a.ctx, opts)
+	require.NoError(a.t, err)
+	require.Len(a.t, list.Items, 1)
+	old := list.Items[0]
+	require.NoError(a.t, pods.Delete(a.ctx, old.Name, metav1.DeleteOptions{}))
+	require.Eventually(a.t, func() bool {
+		current, err := pods.List(a.ctx, opts)
+		if err != nil {
+			return false
+		}
+		for _, p := range current.Items {
+			if p.UID != old.UID && p.Status.Phase == corev1.PodRunning {
+				return true
+			}
+		}
+		return false
+	}, time.Minute, time.Second)
+}
+
+func (a *argoTest) restartManager() {
+	pods := a.kube.CoreV1().Pods("tmo-system")
+	list, err := pods.List(a.ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/instance=tmo"})
+	require.NoError(a.t, err)
+	require.Len(a.t, list.Items, 1)
+	require.NoError(a.t, pods.Delete(a.ctx, list.Items[0].Name, metav1.DeleteOptions{}))
+}
+
+func (a *argoTest) repeatSync() {
+	a.t.Log("full sync of unchanged revision, then a new revision during Drain")
+	a.queries("1", 2)
+	jobs := a.kube.BatchV1().Jobs(ns)
+	before, err := jobs.Get(a.ctx, "general-1-maintenance-drain", metav1.GetOptions{})
+	require.NoError(a.t, err)
+	previous, err := jobs.Get(a.ctx, "general-1-maintenance-resume", metav1.GetOptions{})
+	require.NoError(a.t, err)
+	_, err = a.apps.Patch(a.ctx, "general-1", types.MergePatchType,
+		[]byte(`{"operation":{"sync":{"revision":"0.3.0"}}}`), metav1.PatchOptions{})
+	require.NoError(a.t, err)
+	a.waitHook("1-drain", "Draining", 2)
+	current, err := jobs.Get(a.ctx, before.Name, metav1.GetOptions{})
+	require.NoError(a.t, err)
+	require.NotEqual(a.t, before.UID, current.UID)
+	a.version("1", "0.4.0")
+	a.workload("1", "0.3.0")
+	// The unchanged revision must not replace the Pod. Hold its coordinator
+	// in startup to exercise a manager restart inside the first Resume.
+	a.configure("1", map[string]string{"running": "0", "starting": "true"})
+	a.waitHook("1-resume", "Resuming", 0)
+	a.serving("general-2", "general-3")
+	a.restartManager()
+	a.configure("1", map[string]string{"starting": "false"})
+	a.synced("1", "0.4.0")
+	a.workload("1", "0.4.0")
+	after, err := jobs.Get(a.ctx, before.Name, metav1.GetOptions{})
+	require.NoError(a.t, err)
+	require.NotEqual(a.t, current.UID, after.UID)
+	resumed, err := jobs.Get(a.ctx, previous.Name, metav1.GetOptions{})
+	require.NoError(a.t, err)
+	require.NotEqual(a.t, previous.UID, resumed.UID)
+	a.waitHook("1-resume", "Completed", 0)
+	a.serving("general-1", "general-2", "general-3")
 }
 
 func (a *argoTest) install() {
@@ -164,20 +325,11 @@ func (a *argoTest) install() {
 	_, err = a.kube.CoreV1().Secrets("argocd").Patch(ctx, "argocd-secret", types.MergePatchType,
 		[]byte(`{"stringData":{"server.secretkey":"`+rand.Text()+`"}}`), metav1.PatchOptions{})
 	require.NoError(t, err)
-	lua := file(t, "../../integrations/argocd/health.lua")
-	patch, err := json.Marshal(map[string]any{"data": map[string]string{
-		"timeout.reconciliation": "5s", "timeout.reconciliation.jitter": "0s",
-		"resource.customizations.health.trino.example.io_TrinoMaintenance": string(lua)}})
-	require.NoError(t, err)
-	_, err = a.kube.CoreV1().ConfigMaps("argocd").Patch(ctx, "argocd-cm",
-		types.MergePatchType, patch, metav1.PatchOptions{})
-	require.NoError(t, err)
-
 	chart, packages := t.TempDir(), t.TempDir()
 	require.NoError(t, os.CopyFS(chart, os.DirFS("../../integrations/argocd/trino-chart")))
 	workload := filepath.Join(chart, "templates", "workload.yaml")
 	require.NoError(t, os.WriteFile(workload, file(t, "testdata/argo-workload.yaml"), 0600))
-	for _, v := range []string{"0.1.0", "0.2.0", "0.3.0"} {
+	for _, v := range []string{"0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0", "0.6.0", "0.7.0"} {
 		a.helm("package", chart, "--version", v, "--destination", packages)
 	}
 	a.helm("repo", "index", packages)
@@ -259,7 +411,12 @@ func (a *argoTest) synced(id, v string) {
 }
 
 func (a *argoTest) hook(name, phase string, running int64) bool {
-	obj, err := a.hooks.Get(a.ctx, "general-"+name, metav1.GetOptions{})
+	id, action, _ := strings.Cut(name, "-")
+	j, err := a.kube.BatchV1().Jobs(ns).Get(a.ctx, "general-"+id+"-maintenance-"+action, metav1.GetOptions{})
+	if err != nil {
+		return false
+	}
+	obj, err := a.hooks.Get(a.ctx, jobclient.RequestName(api.MaintenanceAction(action), j.UID), metav1.GetOptions{})
 	if err != nil {
 		return false
 	}
@@ -274,7 +431,10 @@ func (a *argoTest) waitHook(name, phase string, n int64) {
 }
 
 func (a *argoTest) queries(id string, n int) {
-	params := map[string]string{"running": strconv.Itoa(n)}
+	a.configure(id, map[string]string{"running": strconv.Itoa(n)})
+}
+
+func (a *argoTest) configure(id string, params map[string]string) {
 	_, err := a.kube.CoreV1().Services(ns).ProxyGet("http", "fake-trino-"+id, "8080", "fake/queries", params).
 		DoRaw(a.ctx)
 	require.NoError(a.t, err)
@@ -296,8 +456,14 @@ func (a *argoTest) serving(names ...string) {
 }
 
 func (a *argoTest) workload(id, version string) {
-	d, err := a.kube.AppsV1().Deployments(ns).Get(a.ctx, "fake-trino-"+id, metav1.GetOptions{})
+	for _, suffix := range []string{"", "-worker"} {
+		a.deployment("fake-trino-"+id+suffix, version, 1)
+	}
+}
+
+func (a *argoTest) deployment(name, version string, ready int32) {
+	d, err := a.kube.AppsV1().Deployments(ns).Get(a.ctx, name, metav1.GetOptions{})
 	require.NoError(a.t, err)
 	require.Contains(a.t, d.Spec.Template.Spec.Containers[0].Args, "--version="+version)
-	require.EqualValues(a.t, 1, d.Status.ReadyReplicas)
+	require.Equal(a.t, ready, d.Status.ReadyReplicas)
 }

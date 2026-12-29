@@ -9,14 +9,45 @@ trino:
 
 # Trino Gateway / maintenance integration.
 maintenance:
-  # Register the backend during regular Sync.
-  enabled: true
+  enabled: false
+  integration: argocd
   # First sync only registers the backend. Enable hooks in a second commit,
   # before making any changes to the workload.
   hooksEnabled: false
+  image:
+    repository: ghcr.io/arturmkr/trino-maintenance-operator
+    # Use the same tag as the operator.
+    tag: ""
+    pullPolicy: IfNotPresent
+  imagePullSecrets: []
+  drain:
+    # Idle budget once all routes are observed OFF.
+    timeout: 10m
+    # Total budget including waiting for other clusters.
+    jobTimeoutSeconds: 1800
+  resume:
+    jobTimeoutSeconds: 600
+  serviceAccount:
+    create: true
+    name: ""
+  rbac:
+    create: true
+  # Grants the manager GET on the two named Jobs only. Never used to run the Jobs.
+  operatorServiceAccount:
+    namespace: trino-operator-system
+    name: tmo-trino-maintenance-operator
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    seccompProfile: {type: RuntimeDefault}
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities: {drop: ["ALL"]}
   coordinator:
     # URL of the coordinator service. Defaults to http://<release>-trino.<namespace>.svc:<port>
     url: ""
     port: 8080
-    # Optional Secret (same namespace) with username/password for HTTP basic auth on /metrics.
-    credentialsSecret: ""

@@ -56,9 +56,32 @@ _helm-lint:
 		--set gateway.url=https://trino-gateway.example.com \
 		--set gateway.credentialsSecret.name=trino-gateway-auth \
 		--set metrics.enabled=true --set podDisruptionBudget.enabled=true --set replicaCount=2 > /dev/null
+	@anonymous="$$(helm template test $(HELM_CHART) --set gateway.url=http://gateway)"; \
+	if grep -Eq 'credentials-dir|/etc/credentials|secretKeyRef' <<< "$$anonymous"; then exit 1; fi; \
+	auth='gateway.url=https://gateway,gateway.credentialsSecret.name=gateway-auth,coordinator.credentialsSecret.name=shared,coordinator.allowedURLs[0]=https://backend'; \
+	render="$$(helm template test $(HELM_CHART) --set "$$auth")"; \
+	for role in gateway coordinator; do \
+	  grep -q "mountPath: /etc/credentials/$$role" <<< "$$render"; \
+	  grep -q -- "--$$role-credentials-dir=/etc/credentials/$$role" <<< "$$render"; \
+	done; \
+	test "$$(grep -c 'readOnly: true' <<< "$$render")" = 2; \
+	grep -q 'secretName: shared' <<< "$$render"; grep -q 'secretName: gateway-auth' <<< "$$render"; \
+	if grep -Eq 'secretKeyRef|subPath:|resources:.*secrets|GATEWAY_(TOKEN|PASSWORD|USERNAME)' <<< "$$render"; then exit 1; fi; \
+	for invalid in gateway.url=http://gateway coordinator.credentialsSecret.name=gateway-auth coordinator.credentialsSecret.namespace=other; do \
+	  if helm template test $(HELM_CHART) --set "$$auth,$$invalid" >/dev/null 2>&1; then exit 1; fi; \
+	done
 	helm lint integrations/argocd/trino-chart
-	@test "$$(helm template test integrations/argocd/trino-chart | grep -c '^kind: TrinoMaintenance' || :)" = 0
-	@test "$$(helm template test integrations/argocd/trino-chart --set maintenance.hooksEnabled=true | grep -c '^kind: TrinoMaintenance')" = 2
+	@chart=integrations/argocd/trino-chart; \
+	test -z "$$(helm template test $$chart --set maintenance.hooksEnabled=true)"; \
+	reg="$$(helm template test $$chart --set maintenance.enabled=true)"; \
+	test "$$(grep '^kind:' <<< "$$reg")" = 'kind: TrinoCluster'; \
+	args='maintenance.enabled=true,maintenance.hooksEnabled=true,maintenance.image.tag=test'; \
+	render="$$(helm template test $$chart --set "$$args,maintenance.imagePullSecrets[0].name=private")"; \
+	test "$$(grep -c '^kind: Job' <<< "$$render")" = 2; \
+	test "$$(grep -c 'argocd.argoproj.io/hook: Sync' <<< "$$render")" = 2; \
+	test "$$(grep -c 'name: private' <<< "$$render")" = 2; \
+	if grep -Eq 'helm.sh/hook|^kind: TrinoMaintenance|resources:.*secrets|secretKeyRef|credentialsSecret|/etc/credentials' <<< "$$render"; then exit 1; fi; \
+	if helm template test $$chart --set "$$args,maintenance.integration=unknown" >/dev/null 2>&1; then exit 1; fi
 
 .PHONY: generate
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.

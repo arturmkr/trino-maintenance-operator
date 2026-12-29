@@ -3,8 +3,10 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -21,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/recorder"
 
 	api "github.com/arturmkr/trino-maintenance-operator/api/v1alpha1"
+	"github.com/arturmkr/trino-maintenance-operator/internal/jobclient"
 	"github.com/arturmkr/trino-maintenance-operator/internal/maintenance"
 	"github.com/arturmkr/trino-maintenance-operator/internal/trino"
 )
@@ -104,26 +107,31 @@ func (r *TrinoMaintenanceReconciler) step(ctx context.Context, m *api.TrinoMaint
 	if !c.DeletionTimestamp.IsZero() {
 		return maintenance.Result(api.PhaseFailed, "backend configuration is being deleted"), nil
 	}
-	if m.Spec.Action == api.ActionResume && m.Status.ActivatedDrainUID != "" {
-		return r.finishResume(ctx, l, m)
+	if m.Spec.JobUID != "" {
+		ok, err := r.currentJob(ctx, m)
+		if err != nil {
+			return maintenance.Outcome{}, err
+		}
+		if !ok {
+			return maintenance.Result(api.PhaseFailed, "maintenance Job is missing, finished or superseded"), nil
+		}
+	} else if strings.HasPrefix(m.Name, "tmo-drain-") || strings.HasPrefix(m.Name, "tmo-resume-") {
+		return maintenance.Result(api.PhaseFailed, "missing Job identity; check installed CRDs"), nil
 	}
 	t := trino.Coordinator{URL: c.Spec.Coordinator.URL}
 	o := l.owner
-	if m.Spec.Action == api.ActionDrain && o != nil && (o.ClusterUID != c.UID || o.Namespace != m.Namespace || o.Name != m.Name) {
+	if m.Spec.Action == api.ActionDrain && o != nil && !o.canDrain(c, m) {
 		return maintenance.Result(api.PhaseWaiting, "Gateway is under maintenance by %s/%s", o.Namespace, o.Name), nil
 	}
-	if m.Spec.Action == api.ActionResume && (o == nil || o.ClusterUID != c.UID || m.Name != c.Name+"-resume" || o.PreviousResumeUID == m.UID) {
-		return maintenance.Result(api.PhaseFailed, "Resume does not belong to the current drain"), nil
-	}
-	if ref := c.Spec.Coordinator.CredentialsSecret; ref != nil {
-		secret := &corev1.Secret{}
-		if err := r.Reader.Get(ctx, client.ObjectKey{Namespace: c.Namespace, Name: ref.Name}, secret); err != nil {
-			return maintenance.Result(api.PhaseFailed, "reading coordinator credentials: %v", err), nil
+	if m.Spec.Action == api.ActionResume {
+		if receipt := m.Status.ActivatedDrainUID; receipt != "" {
+			if m.Spec.JobUID != "" && receipt != m.Spec.DrainUID {
+				return maintenance.Result(api.PhaseFailed, "activation receipt belongs to a different Drain"), nil
+			}
+			return r.finishResume(ctx, l, m)
 		}
-		t.Username = string(secret.Data["username"])
-		t.Password = string(secret.Data["password"])
-		if t.Username == "" || t.Password == "" {
-			return maintenance.Result(api.PhaseFailed, "coordinator Secret needs username and password"), nil
+		if o == nil || !o.canResume(c, m) {
+			return maintenance.Result(api.PhaseFailed, "Resume does not belong to the current drain"), nil
 		}
 	}
 	v, err := r.Maintenance.Inspect(ctx, t.URL)
@@ -141,6 +149,43 @@ func (r *TrinoMaintenanceReconciler) step(ctx context.Context, m *api.TrinoMaint
 	default:
 		return maintenance.Result(api.PhaseFailed, "unknown action %q", m.Spec.Action), nil
 	}
+}
+
+// Job requests have unique names. Only the current execution for the same
+// registration may continue a failed rollout; never switch protocols mid-window.
+func (o *window) canDrain(c *api.TrinoCluster, m *api.TrinoMaintenance) bool {
+	if o.ClusterUID != c.UID || o.Namespace != m.Namespace || o.ClusterName != c.Name {
+		return false
+	}
+	if o.DrainJobUID != "" {
+		return m.Spec.JobUID != "" && (o.DrainJobUID != m.Spec.JobUID || o.DrainUID == m.UID)
+	}
+	return m.Spec.JobUID == "" && o.Name == m.Name
+}
+
+func (o *window) canResume(c *api.TrinoCluster, m *api.TrinoMaintenance) bool {
+	if o.ClusterUID != c.UID || o.Namespace != m.Namespace || o.ClusterName != c.Name {
+		return false
+	}
+	if o.DrainJobUID != "" {
+		return m.Spec.JobUID != "" && m.Spec.JobUID != o.PreviousResumeJobUID && m.Spec.DrainUID == o.DrainUID
+	}
+	return m.Spec.JobUID == "" && m.Name == c.Name+"-resume" && m.UID != o.PreviousResumeUID
+}
+
+func (r *TrinoMaintenanceReconciler) readJob(ctx context.Context, m *api.TrinoMaintenance, action api.MaintenanceAction) (*batchv1.Job, error) {
+	j := &batchv1.Job{}
+	key := client.ObjectKey{Namespace: m.Namespace, Name: jobclient.JobName(m.Spec.ClusterName, action)}
+	err := r.Reader.Get(ctx, key, j)
+	return j, client.IgnoreNotFound(err)
+}
+
+func (r *TrinoMaintenanceReconciler) currentJob(ctx context.Context, m *api.TrinoMaintenance) (bool, error) {
+	if m.Name != jobclient.RequestName(m.Spec.Action, m.Spec.JobUID) {
+		return false, nil
+	}
+	j, err := r.readJob(ctx, m, m.Spec.Action)
+	return j.UID == m.Spec.JobUID && jobclient.Active(j), err
 }
 
 func configError(resource string, err error) (maintenance.Outcome, error) {
@@ -174,18 +219,14 @@ func (r *TrinoMaintenanceReconciler) drain(ctx context.Context, m *api.TrinoMain
 		return maintenance.Outcome{}, err
 	}
 	if owner == nil || owner.DrainUID != m.UID {
-		// Hooks have stable names, but every creation has a new UID. Fence off
-		// the Resume that already exists, even on a retry of the same Git SHA.
-		previous := &api.TrinoMaintenance{}
-		err := r.Reader.Get(ctx, client.ObjectKey{Namespace: m.Namespace, Name: c.Name + "-resume"}, previous)
-		if client.IgnoreNotFound(err) != nil {
-			return maintenance.Outcome{}, err
-		}
 		next := &window{
 			Namespace: m.Namespace, Name: m.Name, ClusterName: c.Name,
-			ClusterUID: c.UID, DrainUID: m.UID, PreviousResumeUID: previous.UID,
+			ClusterUID: c.UID, DrainUID: m.UID, DrainJobUID: m.Spec.JobUID,
 			VerifiedOffline: owner != nil && owner.VerifiedOffline,
 			Routes:          v.Receipt(),
+		}
+		if err := r.fencePreviousResume(ctx, m, next); err != nil {
+			return maintenance.Outcome{}, err
 		}
 		if owner != nil {
 			next.Routes = owner.Routes
@@ -193,12 +234,22 @@ func (r *TrinoMaintenanceReconciler) drain(ctx context.Context, m *api.TrinoMain
 		// Re-inspect Gateway after the CAS and before any write.
 		return maintenance.Result(api.PhaseDraining, "reserved Gateway; checking routes"), r.saveWindow(ctx, l, next)
 	}
+	if !v.Offline() {
+		m.Status.OfflineSince = nil
+	} else if m.Status.OfflineSince == nil && m.Spec.IdleTimeoutSeconds > 0 {
+		// Persist the start before the first potentially slow metrics request.
+		now := metav1.Now()
+		m.Status.OfflineSince = &now
+		return maintenance.Result(api.PhaseDraining, "all routes OFF; checking coordinator idleness"), nil
+	}
 	out := r.Maintenance.Drain(ctx, t, v, owner.VerifiedOffline)
 	// Metrics are a scrape, not an atomic admission barrier. Confirm an idle
 	// observation on the next poll rather than rolling immediately on the first.
 	if out.Phase == api.PhaseDrained && !owner.VerifiedOffline && !previouslyIdle(m.Status) {
 		out.Phase, out.Message = api.PhaseDraining, "first idle observation; confirming on the next poll"
-		return out, nil
+	}
+	if m.Status.OfflineSince != nil && time.Since(m.Status.OfflineSince.Time) >= time.Duration(m.Spec.IdleTimeoutSeconds)*time.Second {
+		out = maintenance.Result(api.PhaseFailed, "idle timeout: %s", out.Message)
 	}
 	verified := out.Phase == api.PhaseDrained
 	if verified != owner.VerifiedOffline {
@@ -208,6 +259,19 @@ func (r *TrinoMaintenanceReconciler) drain(ctx context.Context, m *api.TrinoMain
 		}
 	}
 	return out, nil
+}
+
+func (r *TrinoMaintenanceReconciler) fencePreviousResume(ctx context.Context, m *api.TrinoMaintenance, next *window) error {
+	if m.Spec.JobUID != "" {
+		// The previous Resume Pod might not even have started to create its CR yet.
+		j, err := r.readJob(ctx, m, api.ActionResume)
+		next.PreviousResumeJobUID = j.UID
+		return err
+	}
+	previous := &api.TrinoMaintenance{}
+	err := r.Reader.Get(ctx, client.ObjectKey{Namespace: m.Namespace, Name: m.Spec.ClusterName + "-resume"}, previous)
+	next.PreviousResumeUID = previous.UID
+	return client.IgnoreNotFound(err)
 }
 
 func previouslyIdle(s api.TrinoMaintenanceStatus) bool {
@@ -222,6 +286,15 @@ func (r *TrinoMaintenanceReconciler) currentHook(ctx context.Context, m *api.Tri
 	}
 	if current.UID != m.UID || !current.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("maintenance hook %s was replaced", m.Name)
+	}
+	if m.Spec.JobUID != "" {
+		ok, err := r.currentJob(ctx, m)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("maintenance Job %s no longer current", m.Spec.JobUID)
+		}
 	}
 	return nil
 }
@@ -240,8 +313,18 @@ func (r *TrinoMaintenanceReconciler) resume(ctx context.Context, m *api.TrinoMai
 	if err := r.Reader.Get(ctx, client.ObjectKey{Namespace: o.Namespace, Name: o.Name}, drain); err != nil {
 		return configError("owning Drain", err)
 	}
-	if drain.UID != o.DrainUID || !drain.DeletionTimestamp.IsZero() || drain.Status.Phase != api.PhaseDrained {
+	if drain.UID != o.DrainUID || !drain.DeletionTimestamp.IsZero() || drain.Status.Phase != api.PhaseDrained ||
+		drain.Spec.Action != api.ActionDrain || drain.Spec.ClusterName != m.Spec.ClusterName || drain.Spec.JobUID != o.DrainJobUID {
 		return maintenance.Result(api.PhaseFailed, "owning Drain is not the verified live hook"), nil
+	}
+	if o.DrainJobUID != "" {
+		j, err := r.readJob(ctx, m, api.ActionDrain)
+		if err != nil {
+			return maintenance.Outcome{}, err
+		}
+		if j.UID != o.DrainJobUID || !jobclient.Complete(j) {
+			return maintenance.Result(api.PhaseFailed, "owning Drain Job was replaced or is not complete"), nil
+		}
 	}
 	// Persist invalidation BEFORE the POST: a timeout or crash is not proof
 	// that Gateway stayed closed. A later Drain must scrape the target again.

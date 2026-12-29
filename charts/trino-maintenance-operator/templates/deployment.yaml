@@ -1,4 +1,13 @@
 {{- include "trino-maintenance-operator.validateGateway" . -}}
+{{- $volumes := list -}}
+{{- $mounts := list -}}
+{{- range $role := list "gateway" "coordinator" -}}
+{{- with (index $.Values $role).credentialsSecret.name -}}
+{{- $name := printf "%s-credentials" $role -}}
+{{- $volumes = append $volumes (dict "name" $name "secret" (dict "secretName" .)) -}}
+{{- $mounts = append $mounts (dict "name" $name "readOnly" true "mountPath" (printf "/etc/credentials/%s" $role)) -}}
+{{- end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -52,6 +61,14 @@ spec:
             - --waiting-interval={{ .Values.operator.waitingInterval }}
             - --poll-interval={{ .Values.operator.pollInterval }}
             - --http-timeout={{ .Values.operator.httpTimeout }}
+            {{- range $role := list "gateway" "coordinator" }}
+            {{- if (index $.Values $role).credentialsSecret.name }}
+            - --{{ $role }}-credentials-dir=/etc/credentials/{{ $role }}
+            {{- end }}
+            {{- end }}
+            {{- range .Values.coordinator.allowedURLs }}
+            - {{ printf "--allowed-coordinator-url=%s" . | quote }}
+            {{- end }}
             {{- range .Values.operator.extraArgs }}
             - {{ . | quote }}
             {{- end }}
@@ -60,26 +77,6 @@ spec:
               valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
             - name: GATEWAY_URL
               value: {{ .Values.gateway.url | quote }}
-            {{- with .Values.gateway.credentialsSecret.name }}
-            - name: GATEWAY_USERNAME
-              valueFrom:
-                secretKeyRef:
-                  name: {{ . }}
-                  key: username
-                  optional: true
-            - name: GATEWAY_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ . }}
-                  key: password
-                  optional: true
-            - name: GATEWAY_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ . }}
-                  key: token
-                  optional: true
-            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -100,11 +97,11 @@ spec:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-          {{- with .Values.extraVolumeMounts }}
+          {{- with concat $mounts .Values.extraVolumeMounts }}
           volumeMounts:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-      {{- with .Values.extraVolumes }}
+      {{- with concat $volumes .Values.extraVolumes }}
       volumes:
         {{- toYaml . | nindent 8 }}
       {{- end }}

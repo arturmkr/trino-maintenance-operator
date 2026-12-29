@@ -17,7 +17,7 @@ Layout beyond the Kubebuilder defaults:
 - `charts/trino-maintenance-operator/` - hand-written Helm chart. CRDs in `crds/` are copied from
   `config/crd/bases` by `make manifests` (`make helm-crds`); never edit them by hand. Keep the
   ClusterRole rules in `templates/rbac.yaml` in sync with the RBAC markers / `config/rbac/role.yaml`.
-- `integrations/argocd/` - `health.lua` (tested with gopher-lua) and hook templates for the Trino chart.
+- `integrations/argocd/` - Sync Job templates for the Trino chart and the deprecated Lua check.
 
 Verification (run before finishing a change):
 ```
@@ -29,7 +29,10 @@ make e2e-trino       # two real Trinos, Gateway + managed Postgres; no K3s
 ```
 Notes:
 - Run tests only in the Compose runner. Never use a host Kubernetes client or current context.
-- Gateway credentials are read from `GATEWAY_USERNAME`/`GATEWAY_PASSWORD`/`GATEWAY_TOKEN` env only.
+- Only the manager mounts credentials: separate read-only Gateway and shared coordinator Secret
+  volumes in the operator namespace. Read one `..data` generation per request, never via env,
+  subPath, the Kubernetes Secret API or Jobs. Require verified HTTPS, an operator-controlled
+  coordinator URL allowlist and no redirects. Never record credential values or HTTP error bodies.
 - The TrinoMaintenance spec is immutable (CEL rule); a new operation = a new object.
 - Behavioural invariants to preserve: never activate a backend outside `Resume`; never deactivate
   without owning the Gateway window and saving the original route flags; `Failed` is terminal;

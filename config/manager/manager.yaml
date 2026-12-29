@@ -66,8 +66,7 @@ spec:
         env:
           - name: POD_NAMESPACE
             valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
-          # Base URL of the Trino Gateway this operator manages. Credentials, if any,
-          # come from GATEWAY_USERNAME/GATEWAY_PASSWORD or GATEWAY_TOKEN (e.g. via a Secret).
+          # Anonymous by default. For HTTPS and mounted Secrets use the credentials patch.
           - name: GATEWAY_URL
             value: http://trino-gateway.trino-gateway.svc:8080
         image: controller:latest

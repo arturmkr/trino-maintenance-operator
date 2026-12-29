@@ -8,15 +8,18 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/arturmkr/trino-maintenance-operator/internal/fakes"
 	"github.com/arturmkr/trino-maintenance-operator/internal/gateway"
+	"github.com/arturmkr/trino-maintenance-operator/test/volumetest"
 )
 
-func newTestGateway(t *testing.T, fg *fakes.Gateway, creds gateway.Credentials) *gateway.HTTPClient {
+func newTestGateway(t *testing.T, fg *fakes.Gateway, dir string) *gateway.HTTPClient {
 	t.Helper()
-	srv := httptest.NewServer(fg)
+	srv := httptest.NewTLSServer(fg)
 	t.Cleanup(srv.Close)
-	c, err := gateway.NewHTTPClient(srv.URL+"/", creds)
+	c, err := gateway.NewHTTPClient(srv.URL+"/", dir, gateway.WithHTTPClient(srv.Client()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,7 +28,7 @@ func newTestGateway(t *testing.T, fg *fakes.Gateway, creds gateway.Credentials) 
 
 func TestNewHTTPClient_RejectsInvalidURL(t *testing.T) {
 	for _, u := range []string{"", "not-a-url", "localhost:8080"} {
-		if _, err := gateway.NewHTTPClient(u, gateway.Credentials{}); err == nil {
+		if _, err := gateway.NewHTTPClient(u, ""); err == nil {
 			t.Fatalf("expected error for %q", u)
 		}
 	}
@@ -36,7 +39,7 @@ func TestListActivateDeactivate(t *testing.T) {
 		gateway.Backend{Name: "general-1", ProxyTo: "http://g1:8080", Active: true},
 		gateway.Backend{Name: "general-2", ProxyTo: "http://g2:8080", Active: true},
 	)
-	c := newTestGateway(t, fg, gateway.Credentials{})
+	c := newTestGateway(t, fg, "")
 	ctx := context.Background()
 
 	backends, err := c.ListBackends(ctx)
@@ -69,7 +72,7 @@ func TestListActivateDeactivate(t *testing.T) {
 
 func TestErrors(t *testing.T) {
 	fg := fakes.NewGateway()
-	c := newTestGateway(t, fg, gateway.Credentials{})
+	c := newTestGateway(t, fg, "")
 
 	err := c.SetActive(context.Background(), gateway.Backend{Name: "missing"}, false)
 	var ge *gateway.Error
@@ -101,7 +104,7 @@ func TestSlashRouteUpdatePreservesConfiguration(t *testing.T) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	c, err := gateway.NewHTTPClient(srv.URL, gateway.Credentials{})
+	c, err := gateway.NewHTTPClient(srv.URL, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,12 +122,14 @@ func TestBasicAuth(t *testing.T) {
 	fg := fakes.NewGateway(gateway.Backend{Name: "general-1", ProxyTo: "http://one", Active: true})
 	fg.Username, fg.Password = "api", "secret"
 
-	unauth := newTestGateway(t, fg, gateway.Credentials{})
+	unauth := newTestGateway(t, fg, "")
 	if _, err := unauth.ListBackends(context.Background()); err == nil {
 		t.Fatal("expected 401 without credentials")
 	}
 
-	auth := newTestGateway(t, fg, gateway.Credentials{Username: "api", Password: "secret"})
+	dir := t.TempDir()
+	volumetest.Project(t, dir, map[string]string{"username": "api", "password": "secret"})
+	auth := newTestGateway(t, fg, dir)
 	if _, err := auth.ListBackends(context.Background()); err != nil {
 		t.Fatalf("expected success with credentials: %v", err)
 	}
@@ -132,19 +137,42 @@ func TestBasicAuth(t *testing.T) {
 
 func TestBearerToken(t *testing.T) {
 	var got string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got = r.Header.Get("Authorization")
 		_, _ = w.Write([]byte(`{"code":200,"data":[]}`))
 	}))
 	t.Cleanup(srv.Close)
-	c, err := gateway.NewHTTPClient(srv.URL, gateway.Credentials{Token: "jwt-token", Username: "ignored"})
+	dir := t.TempDir()
+	volumetest.Project(t, dir, map[string]string{"token": "jwt-token"})
+	c, err := gateway.NewHTTPClient(srv.URL, dir, gateway.WithHTTPClient(srv.Client()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.ListBackends(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got != "Bearer jwt-token" {
-		t.Fatalf("Authorization = %q", got)
-	}
+	require.Equal(t, "Bearer jwt-token", got)
+	volumetest.Project(t, dir, map[string]string{"token": "rotated"})
+	_, err = c.ListBackends(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "Bearer rotated", got)
+}
+
+func TestGatewayRejectsUnsafeTransportAndRedactsResponses(t *testing.T) {
+	dir := t.TempDir()
+	volumetest.Project(t, dir, map[string]string{"token": "private-token"})
+	_, err := gateway.NewHTTPClient("http://gateway", dir)
+	require.Error(t, err)
+	_, err = gateway.NewHTTPClient("https://private-token@gateway", dir)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "private-token")
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, r.Header.Get("Authorization"), http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	c, err := gateway.NewHTTPClient(srv.URL, dir, gateway.WithHTTPClient(srv.Client()))
+	require.NoError(t, err)
+	_, err = c.ListBackends(t.Context())
+	require.ErrorContains(t, err, "401")
+	require.NotContains(t, err.Error(), "private-token")
 }
