@@ -56,6 +56,15 @@ trino_execution_name_QueryManager_RunningQueries_OneMinute_Rate 0.3
 			want: trino.QueryStats{},
 		},
 		{
+			name: "one unfinished query beyond float64 integer precision",
+			input: `trino_QueryManager_RunningQueries 0.0
+trino_QueryManager_QueuedQueries 0e0
+trino_QueryManager_SubmittedQueries 9007199254740993
+trino_QueryManager_CompletedQueries 9007199254740992
+`,
+			want: trino.QueryStats{Unfinished: 1},
+		},
+		{
 			name:    "zero gauges alone are not sufficient",
 			input:   "trino_execution_name_QueryManager_RunningQueries 0\ntrino_execution_name_QueryManager_QueuedQueries 0\n",
 			wantErr: true,
@@ -82,6 +91,32 @@ trino_execution_name_QueryManager_RunningQueries_OneMinute_Rate 0.3
 			}
 		})
 	}
+}
+
+func TestRejectAmbiguousIdleMetrics(t *testing.T) {
+	const idle = `trino_QueryManager_RunningQueries 0
+trino_QueryManager_QueuedQueries 0
+trino_QueryManager_SubmittedQueries 10
+trino_QueryManager_CompletedQueries 10
+`
+	for line := range strings.SplitSeq(strings.TrimSpace(idle), "\n") {
+		name, _, _ := strings.Cut(line, " ")
+		t.Run(name, func(t *testing.T) {
+			_, err := trino.ParseQueryStats(strings.NewReader(strings.Replace(idle, line, "", 1)))
+			require.ErrorContains(t, err, "missing")
+			_, err = trino.ParseQueryStats(strings.NewReader(idle + line + "\n"))
+			require.ErrorContains(t, err, "ambiguous")
+		})
+	}
+	for _, value := range []string{"NaN", "+Inf", "-Inf", "-1", "0.5", "9223372036854775808"} {
+		t.Run(value, func(t *testing.T) {
+			input := strings.Replace(idle, "RunningQueries 0", "RunningQueries "+value, 1)
+			_, err := trino.ParseQueryStats(strings.NewReader(input))
+			require.Error(t, err)
+		})
+	}
+	_, err := trino.ParseQueryStats(strings.NewReader(strings.Replace(idle, "CompletedQueries 10", "CompletedQueries 11", 1)))
+	require.ErrorContains(t, err, "inconsistent")
 }
 
 func TestHTTPClient_AgainstFakeCoordinator(t *testing.T) {

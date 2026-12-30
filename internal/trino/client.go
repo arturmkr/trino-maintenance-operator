@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -104,11 +105,22 @@ func (h *HTTPClient) Info(ctx context.Context, c Coordinator) (Info, error) {
 	return wire.Info, nil
 }
 
+// Some ingress routes match Host (HTTP/2 :authority) literally. Keep the
+// validated URL intact for dialing and TLS, including any non-default port.
+func coordinatorAuthority(u *url.URL) string {
+	port := u.Port()
+	if (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
+		return strings.TrimSuffix(u.Host, ":"+port)
+	}
+	return u.Host
+}
+
 func (h *HTTPClient) get(ctx context.Context, c Coordinator, path, accept string) (io.ReadCloser, error) {
 	req, err := h.creds.Request(ctx, http.MethodGet, c.URL, path, nil)
 	if err != nil {
 		return nil, err
 	}
+	req.Host = coordinatorAuthority(req.URL)
 	req.Header.Set("Accept", accept)
 	if req.Header.Get("Authorization") == "" {
 		req.Header.Set("X-Trino-User", DefaultUser)

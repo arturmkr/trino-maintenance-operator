@@ -120,6 +120,11 @@ installed by the workload chart. It restricts writes, not visibility of namespac
 
 ## Recovery
 
+**Operator restart while Draining:** the same active Drain Job can continue against the saved
+window if the cluster identity and routes still match. Restarting the operator does not reset
+`offlineSince` or extend the Job deadline. Check the actual Job and request status after restart.
+If Drain has already failed, upgrading the operator alone will not restart it.
+
 **Broken rollout:** an unhealthy wave 0 blocks Resume. The backend stays OFF and peers wait. Fix
 and re-sync the same Application; if Argo is still waiting on the old broken rollout, terminate that
 sync first. A fresh Drain can recover using the previous proven idle checkpoint only while the same
@@ -130,6 +135,11 @@ does not cancel an already issued Gateway write or revert traffic. An interrupte
 partially restored routes. A failed or missing Job cannot start a new reconcile step. Use a fresh full
 sync of the owning Application, not a standalone Resume or a retry that skips Drain. With no positive
 idle checkpoint an unavailable coordinator requires repair or manual handover.
+
+A fresh Drain Job for the same `TrinoCluster` UID takes over the existing window and keeps
+the original route flags, even if all routes are now OFF. The previous Resume Job cannot
+authorize activation for the new Drain. Other clusters wait until the owner's Resume releases
+the window. If a waiting Job times out, start a fresh full sync for that Application as well.
 
 **Cleanup:** requests are retained for diagnosis. With syncs paused, archive terminal CRs, match
 Resume receipts to Drain UIDs, verify the window no longer references them and that no Job still

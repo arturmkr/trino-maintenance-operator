@@ -6,8 +6,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/arturmkr/trino-maintenance-operator/internal/fakes"
@@ -87,18 +90,48 @@ func TestErrors(t *testing.T) {
 	}
 }
 
+func TestRejectIncompleteGatewayInventory(t *testing.T) {
+	const route = `{"name":"one","proxyTo":"https://one:443","active":true}`
+	for name, rows := range map[string]string{
+		"missing active": `{"name":"one","proxyTo":"https://one"}`,
+		"string active":  `{"name":"one","proxyTo":"https://one","active":"false"}`,
+		"missing URL":    `{"name":"one","active":false}`,
+		"duplicate name": route + "," + route,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"code":200,"data":[` + rows + `]}`))
+			}))
+			defer srv.Close()
+			c, err := gateway.NewHTTPClient(srv.URL, "")
+			require.NoError(t, err)
+			backends, err := c.ListBackends(t.Context())
+			require.Error(t, err)
+			require.Empty(t, backends)
+		})
+	}
+}
+
 func TestSlashRouteUpdatePreservesConfiguration(t *testing.T) {
-	writes := 0
+	const active = `{"name":"cell/one","routingGroup":"ad/hoc","proxyTo":"https://one:443","tags":["gold"],"externalUrl":"https://ui","extra":{"key":7},"active":true}`
+	inactive := strings.Replace(active, `"active":true`, `"active":false`, 1)
+	var writes atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.RequestURI() {
 		case "GET /entity/GATEWAY_BACKEND":
-			_, _ = w.Write([]byte(`[{"name":"cell/one","routingGroup":"ad/hoc","proxyTo":"http://one","active":true,"tags":["gold"],"externalUrl":"https://ui","extra":{"key":7}}]`))
-		case "POST /entity?entityType=GATEWAY_BACKEND":
-			writes++
-			var fields map[string]json.RawMessage
-			if err := json.NewDecoder(r.Body).Decode(&fields); err != nil || string(fields["active"]) != "false" || string(fields["routingGroup"]) != `"ad/hoc"` || string(fields["tags"]) != `["gold"]` || string(fields["externalUrl"]) != `"https://ui"` || string(fields["extra"]) != `{"key":7}` {
-				t.Errorf("lost route configuration: %s (%v)", fields, err)
+			current := active
+			if writes.Load() == 1 {
+				current = inactive
 			}
+			_, _ = w.Write([]byte("[" + current + "]"))
+		case "POST /entity?entityType=GATEWAY_BACKEND":
+			want := inactive
+			if writes.Add(1) == 2 {
+				want = active
+			}
+			var payload json.RawMessage
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+			assert.JSONEq(t, want, string(payload))
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL)
 		}
@@ -108,14 +141,14 @@ func TestSlashRouteUpdatePreservesConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := gateway.Backend{Name: "cell/one", ProxyTo: "http://one", Active: true}
-	if err := c.SetActive(t.Context(), b, false); err != nil {
-		t.Fatal(err)
-	}
+	b := gateway.Backend{Name: "cell/one", ProxyTo: "https://one:443", Active: true}
+	require.NoError(t, c.SetActive(t.Context(), b, false))
+	b.Active = false
+	require.NoError(t, c.SetActive(t.Context(), b, true))
+	require.Equal(t, int32(2), writes.Load())
 	b.ProxyTo = "http://different"
-	if err := c.SetActive(t.Context(), b, false); err == nil || writes != 1 {
-		t.Fatalf("changed endpoint accepted: %v, %d writes", err, writes)
-	}
+	require.Error(t, c.SetActive(t.Context(), b, false))
+	require.Equal(t, int32(2), writes.Load())
 }
 
 func TestBasicAuth(t *testing.T) {

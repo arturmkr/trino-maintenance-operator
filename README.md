@@ -154,6 +154,11 @@ scheme, host, port and base path using the same rules as Drain. A missing regist
 Gateway lookup blocks the request; it is not a coordinator outage or evidence of idleness.
 Adding a registered cluster needs no operator values change or restart.
 
+For coordinator requests the operator omits the scheme's default port (`:443` for HTTPS,
+`:80` for HTTP) from HTTP/1.1 `Host` and HTTP/2 `:authority`. This lets an ingress match
+`example.com` even when Gateway stores `https://example.com:443`. Non-default ports and
+base paths are preserved. Drain and Resume never rewrite `proxyTo`.
+
 **Gateway registration is a trust boundary.** Anyone able to change `proxyTo` can designate
 a destination for the shared credentials. Restrict registration writes, DNS and certificate
 issuance to trusted administrators. A TrinoCluster alone cannot authorize a destination.

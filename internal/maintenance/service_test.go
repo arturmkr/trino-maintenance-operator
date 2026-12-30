@@ -3,8 +3,13 @@ package maintenance
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	api "github.com/arturmkr/trino-maintenance-operator/api/v1alpha1"
 	"github.com/arturmkr/trino-maintenance-operator/internal/gateway"
@@ -118,6 +123,80 @@ func TestDrain(t *testing.T) {
 		})
 	}
 }
+
+type metricsTransport struct {
+	status int
+	body   string
+	err    error
+}
+
+func (m metricsTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	return &http.Response{StatusCode: m.status, Body: io.NopCloser(strings.NewReader(m.body))}, nil
+}
+
+func TestDrainWithUnavailableOrInvalidTelemetry(t *testing.T) {
+	const idle = `trino_QueryManager_RunningQueries 0
+trino_QueryManager_QueuedQueries 0
+trino_QueryManager_SubmittedQueries 1
+trino_QueryManager_CompletedQueries 1
+`
+	for _, tc := range []struct {
+		name     string
+		response metricsTransport
+		canReuse bool
+	}{
+		{"empty", metricsTransport{status: 200}, false},
+		{"missing", metricsTransport{status: 200, body: "trino_QueryManager_RunningQueries 0\n"}, false},
+		{"duplicate", metricsTransport{status: 200, body: idle + idle}, false},
+		{"inconsistent", metricsTransport{status: 200, body: strings.Replace(idle, "CompletedQueries 1", "CompletedQueries 2", 1)}, false},
+		{"unauthorized", metricsTransport{status: 401}, false},
+		{"forbidden", metricsTransport{status: 403}, false},
+		{"not found", metricsTransport{status: 404}, false},
+		{"rate limited", metricsTransport{status: 429}, false},
+		{"internal error", metricsTransport{status: 500}, false},
+		{"bad gateway", metricsTransport{status: 502}, true},
+		{"unavailable", metricsTransport{status: 503}, true},
+		{"gateway timeout", metricsTransport{status: 504}, true},
+		{"request timeout", metricsTransport{err: context.DeadlineExceeded}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, err := trino.NewHTTPClient(&http.Client{Transport: tc.response}, "", nil)
+			require.NoError(t, err)
+			s := NewService(&stubGateway{}, tr)
+			off := Snapshot{Routes: []gateway.Backend{{Name: "one", ProxyTo: target.URL}}}
+			for _, verified := range []bool{false, true} {
+				out := s.Drain(t.Context(), target, off, verified)
+				want := api.PhaseDraining
+				if verified && tc.canReuse {
+					want = api.PhaseDrained
+				}
+				require.Equal(t, want, out.Phase, "verified=%t: %s", verified, out.Message)
+				require.Nil(t, out.Stats, "a failed scrape must not invent zero counts")
+			}
+		})
+	}
+}
+
+func TestResumeRejectsChangedRoutes(t *testing.T) {
+	original := []Route{{Name: "a", Active: true}, {Name: "b"}}
+	for name, routes := range map[string][]gateway.Backend{
+		"alias added":       {{Name: "a"}, {Name: "b"}, {Name: "c"}},
+		"alias removed":     {{Name: "a"}},
+		"alias replaced":    {{Name: "a"}, {Name: "c"}},
+		"disabled reopened": {{Name: "a", Active: true, Status: "HEALTHY"}, {Name: "b", Active: true, Status: "HEALTHY"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gw := &stubGateway{}
+			out := NewService(gw, nil).Resume(t.Context(), Snapshot{Routes: routes}, original)
+			require.Equal(t, api.PhaseFailed, out.Phase)
+			require.Empty(t, gw.writes)
+		})
+	}
+}
+
 func TestResumeWaitsForGateway(t *testing.T) {
 	s := NewService(&stubGateway{}, stubTrino{})
 	for _, tc := range []struct {
