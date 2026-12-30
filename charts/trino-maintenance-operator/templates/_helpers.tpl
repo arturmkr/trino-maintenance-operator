@@ -82,6 +82,27 @@ Validate gateway values
 {{- if and $secret.namespace (ne $secret.namespace $.Release.Namespace) }}
 {{- fail (printf "%s credentials must be in the operator release namespace" $role) }}
 {{- end }}
+{{- range $field := list "usernameKey" "passwordKey" "tokenKey" }}
+{{- if hasKey $secret $field }}
+{{- $key := index $secret $field }}
+{{- if or (not (kindIs "string" $key)) (not (regexMatch `^[a-zA-Z0-9._-]{1,253}$` $key)) (eq $key ".") (hasPrefix ".." $key) }}
+{{- fail (printf "%s.credentialsSecret.%s must be a valid Secret key" $role $field) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $basic := or $secret.usernameKey $secret.passwordKey }}
+{{- if and (or $basic $secret.tokenKey) (not $secret.name) }}
+{{- fail (printf "%s.credentialsSecret.name is required for key mappings" $role) }}
+{{- end }}
+{{- if and $secret.tokenKey (eq $role "coordinator") }}
+{{- fail "coordinator supports Basic authentication only; tokenKey is not supported" }}
+{{- end }}
+{{- if and $basic $secret.tokenKey }}
+{{- fail "gateway.credentialsSecret.tokenKey cannot be combined with Basic authentication settings" }}
+{{- end }}
+{{- if eq (default "username" $secret.usernameKey) (default "password" $secret.passwordKey) }}
+{{- fail (printf "%s username and password keys must be different" $role) }}
+{{- end }}
 {{- end }}
 {{- $gw := .Values.gateway.credentialsSecret.name }}
 {{- $co := .Values.coordinator.credentialsSecret.name }}

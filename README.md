@@ -116,14 +116,18 @@ customize and enable `config/default/credentials_patch.yaml` in `config/default/
 
 ### Authentication and rotation
 
-Configure credentials in the **operator** chart only, not the workload chart. Both Secrets must
-already exist in the operator release namespace. Use different Secrets and different service identities:
+Configure credentials in the **operator** chart only, not the workload chart. Each configured Secret
+must exist in the operator release namespace. Use different Secrets and service identities.
+For Basic authentication, store both the username and the password in the same Secret.
+For example, the Gateway below uses custom keys and the coordinator uses the standard pair:
 
 ```yaml
 gateway:
   url: https://trino-gateway.example.com
   credentialsSecret:
     name: trino-gateway-auth
+    usernameKey: admin_username
+    passwordKey: admin_password
 coordinator:
   credentialsSecret:
     name: trino-maintenance-auth
@@ -132,10 +136,16 @@ coordinator:
     - https://trino-etl.example.com
 ```
 
-| Manager volume (read-only) | Secret keys | Scope |
-|---|---|---|
-| `/etc/credentials/gateway` | `username` and `password`, **or** `token` | One Gateway |
-| `/etc/credentials/coordinator` | `username` and `password` | Shared by all coordinators, only `GET /metrics` and `GET /v1/info` |
+Install into the namespace containing the Secrets, for example `-n trino -f values.yaml`.
+The coordinator uses the shared account only for `GET /metrics` and `GET /v1/info`.
+Unrelated keys such as `host`, `port` and `protocol` are ignored.
+
+With just `credentialsSecret.name`, the manager reads `username` and `password` (Basic) or
+`token` (Gateway Bearer only). Existing configurations need no changes. To select different keys,
+set `credentialsSecret.usernameKey` and/or `passwordKey`, or `tokenKey` for Gateway Bearer.
+The chart maps these keys to the standard filenames using Kubernetes `secret.items`.
+Do not mix Basic and Bearer settings.
+See the [chart examples and validation rules](charts/trino-maintenance-operator/README.md).
 
 Empty `credentialsSecret.name` disables authentication independently for each client. Leave
 `coordinator.allowedURLs` empty when anonymous. When authenticated, explicitly list every trusted
@@ -145,7 +155,7 @@ list, DNS, certificate issuance and Gateway registrations with the platform team
 are followed. TLS verification is always enabled. For private roots, mount a CA bundle via
 `extraVolumes` and `extraVolumeMounts` and set `SSL_CERT_FILE` in `extraEnv` to its path.
 
-Never pass passwords or tokens as Helm values, flags or environment variables. Only directory
+Never pass credential values as Helm values, flags or environment variables. Only directory
 paths and trusted URLs are passed to the manager. No Secret API permissions are needed by either
 ServiceAccount; kubelet mounts the volumes. Jobs never receive either volume.
 
@@ -154,7 +164,9 @@ in a Basic username, and no whitespace in a bearer token. Keep only one authenti
 per Secret. No `subPath`: the manager opens one kubelet `..data` generation per request, so rotations
 do not require a process restart or mix Basic credentials across generations. Changes propagate
 eventually and at different times on different nodes. Allow an overlap before revoking old credentials.
-A missing Secret blocks Pod startup. Invalid initial data prevents manager startup. Later read errors
+A missing Secret or a missing explicitly mapped key blocks Pod startup. Invalid initial data prevents
+manager startup. If a required key is removed, kubelet may retain the last successful projection;
+rotate by replacing values, not by deleting keys. Later read errors
 or invalid data prevent the request; no cached or anonymous fallback. Correct the projection and
 retry failed operations with a new request. A denied scrape is not evidence of idleness or an outage.
 

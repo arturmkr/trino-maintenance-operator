@@ -66,9 +66,22 @@ _helm-lint:
 	done; \
 	test "$$(grep -c 'readOnly: true' <<< "$$render")" = 2; \
 	grep -q 'secretName: shared' <<< "$$render"; grep -q 'secretName: gateway-auth' <<< "$$render"; \
+	if grep -q 'items:' <<< "$$render"; then exit 1; fi; \
 	if grep -Eq 'secretKeyRef|subPath:|resources:.*secrets|GATEWAY_(TOKEN|PASSWORD|USERNAME)' <<< "$$render"; then exit 1; fi; \
-	for invalid in gateway.url=http://gateway coordinator.credentialsSecret.name=gateway-auth coordinator.credentialsSecret.namespace=other; do \
-	  if helm template test $(HELM_CHART) --set "$$auth,$$invalid" >/dev/null 2>&1; then exit 1; fi; \
+	gw=gateway.credentialsSecret; co=coordinator.credentialsSecret; \
+	basic="$$gw.usernameKey=admin_username,$$gw.passwordKey=admin_password"; \
+	render="$$(helm template test $(HELM_CHART) --set "$$auth,$$basic,$$co.usernameKey=login,$$co.passwordKey=pass")"; \
+	for pair in admin_username:username admin_password:password login:username pass:password; do \
+	  grep -A1 "key: $${pair%:*}$$" <<< "$$render" | grep -q "path: $${pair#*:}$$"; \
+	done; \
+	render="$$(helm template test $(HELM_CHART) --set "$$auth,$$gw.tokenKey=access_token,$$co.passwordKey=pw")"; \
+	test "$$(grep -c 'key: ' <<< "$$render")" = 3; \
+	grep -A1 'key: access_token$$' <<< "$$render" | grep -q 'path: token$$'; \
+	grep -A1 'key: username$$' <<< "$$render" | grep -q 'path: username$$'; \
+	for invalid in gateway.url=http://gateway $$co.name=gateway-auth $$co.namespace=other \
+	  $$gw.name=,$$gw.usernameKey=login $$gw.usernameKey= $$co.passwordKey=../pw $$gw.usernameKey=password \
+	  $$co.tokenKey=jwt $$gw.tokenKey=jwt,$$basic; do \
+	  if helm template test $(HELM_CHART) --set "$$auth,$$invalid" >/dev/null 2>&1; then echo "Accepted invalid $$invalid"; exit 1; fi; \
 	done
 	helm lint integrations/argocd/trino-chart
 	@chart=integrations/argocd/trino-chart; \

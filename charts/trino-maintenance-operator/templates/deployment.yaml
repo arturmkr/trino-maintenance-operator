@@ -2,9 +2,19 @@
 {{- $volumes := list -}}
 {{- $mounts := list -}}
 {{- range $role := list "gateway" "coordinator" -}}
-{{- with (index $.Values $role).credentialsSecret.name -}}
+{{- $keys := (index $.Values $role).credentialsSecret -}}
+{{- if $keys.name -}}
 {{- $name := printf "%s-credentials" $role -}}
-{{- $volumes = append $volumes (dict "name" $name "secret" (dict "secretName" .)) -}}
+{{- $secret := dict "secretName" $keys.name -}}
+{{- /* Without explicit settings mount the whole Secret for Basic/Bearer detection. */ -}}
+{{- if $keys.tokenKey -}}
+{{- $_ := set $secret "items" (list (dict "key" $keys.tokenKey "path" "token")) -}}
+{{- else if or $keys.usernameKey $keys.passwordKey -}}
+{{- $_ := set $secret "items" (list
+      (dict "key" (default "username" $keys.usernameKey) "path" "username")
+      (dict "key" (default "password" $keys.passwordKey) "path" "password")) -}}
+{{- end -}}
+{{- $volumes = append $volumes (dict "name" $name "secret" $secret) -}}
 {{- $mounts = append $mounts (dict "name" $name "readOnly" true "mountPath" (printf "/etc/credentials/%s" $role)) -}}
 {{- end -}}
 {{- end -}}

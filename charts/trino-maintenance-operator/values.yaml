@@ -22,14 +22,22 @@ gateway:
   #   username / password - HTTP basic auth (Gateway form/basic authentication,
   #                         USER and API privileges; also ADMIN for slash-containing backend names)
   #   token               - bearer token (Gateway JWT authentication)
-  # All keys are optional; an empty name disables authentication.
   credentialsSecret:
+    # Empty disables authentication. Name alone auto-detects Basic or Bearer.
     name: ""
+    # Basic: both values must be in this Secret. Override either or both key names.
+    # usernameKey: username
+    # passwordKey: password
+    # Alternatively, select a Bearer token (no Basic settings).
+    # tokenKey: token
 
 coordinator:
   # Shared Basic authentication for GET /metrics and GET /v1/info.
   credentialsSecret:
     name: ""
+    # Both values must be in this Secret. Override either or both key names.
+    # usernameKey: username
+    # passwordKey: password
   # Exact trusted HTTPS base URLs, required only when authentication is enabled.
   allowedURLs: []
 

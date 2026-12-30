@@ -2,7 +2,7 @@ trino-maintenance-operator {{ .Chart.AppVersion }} is being deployed to namespac
 
 Trino Gateway: configured
 {{- if .Values.gateway.credentialsSecret.name }}
-Gateway credentials: Secret/{{ .Values.gateway.credentialsSecret.name }} (keys: username/password or token)
+Gateway credentials: Secret/{{ .Values.gateway.credentialsSecret.name }} (read-only volume)
 {{- else }}
 Gateway credentials: none (unauthenticated API)
 {{- end }}
