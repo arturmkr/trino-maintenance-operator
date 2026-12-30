@@ -1,7 +1,7 @@
 # Trino Maintenance Operator: authentication
 
-Use existing Secrets in the Helm release namespace. Set `gateway.url` and, for an authenticated
-coordinator, `coordinator.allowedURLs` to trusted HTTPS base URLs. The two clients must use
+Use existing Secrets in the Helm release namespace. Set `gateway.url` to a trusted HTTPS base
+URL when either client uses authentication. The two clients must use
 different Secrets. No Secret API permissions, Secret copies or changes to TrinoCluster are needed.
 
 ```yaml
@@ -14,13 +14,13 @@ gateway:
 coordinator:
   credentialsSecret:
     name: trino-maintenance-auth
-  allowedURLs:
-    - https://trino-general.example.com
-    - https://trino-etl.example.com
 ```
 
-Choose one row per client. The examples below are fields under `gateway` or `coordinator`;
-omit `allowedURLs` when coordinator authentication is disabled.
+For each authenticated coordinator request, the operator checks the current Gateway registrations
+and uses the matching HTTPS `proxyTo`, including for OFF routes. No per-cluster chart settings are
+needed. Restrict Gateway registration writes to administrators trusted with the shared credentials.
+
+Choose one row per client. The examples below are fields under `gateway` or `coordinator`.
 
 | Mode | Client fields | Required Secret keys |
 |---|---|---|

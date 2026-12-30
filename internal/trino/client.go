@@ -67,8 +67,8 @@ type HTTPClient struct {
 }
 
 // NewHTTPClient uses one shared identity for the operator's trusted coordinators.
-func NewHTTPClient(hc *http.Client, credentialsDir string, allowed []string) (*HTTPClient, error) {
-	creds, err := credentials.Coordinator(credentialsDir, allowed)
+func NewHTTPClient(hc *http.Client, credentialsDir string, registry credentials.CoordinatorRegistry) (*HTTPClient, error) {
+	creds, err := credentials.Coordinator(credentialsDir, registry)
 	if err != nil {
 		return nil, err
 	}

@@ -58,7 +58,7 @@ _helm-lint:
 		--set metrics.enabled=true --set podDisruptionBudget.enabled=true --set replicaCount=2 > /dev/null
 	@anonymous="$$(helm template test $(HELM_CHART) --set gateway.url=http://gateway)"; \
 	if grep -Eq 'credentials-dir|/etc/credentials|secretKeyRef' <<< "$$anonymous"; then exit 1; fi; \
-	auth='gateway.url=https://gateway,gateway.credentialsSecret.name=gateway-auth,coordinator.credentialsSecret.name=shared,coordinator.allowedURLs[0]=https://backend'; \
+	auth='gateway.url=https://gateway,gateway.credentialsSecret.name=gateway-auth,coordinator.credentialsSecret.name=shared'; \
 	render="$$(helm template test $(HELM_CHART) --set "$$auth")"; \
 	for role in gateway coordinator; do \
 	  grep -q "mountPath: /etc/credentials/$$role" <<< "$$render"; \
@@ -86,7 +86,7 @@ _helm-lint:
 	test "$$(grep -c 'key: ' <<< "$$render")" = 3; \
 	grep -A1 'key: access_token$$' <<< "$$render" | grep -q 'path: token$$'; \
 	grep -A1 'key: username$$' <<< "$$render" | grep -q 'path: username$$'; \
-	for invalid in gateway.url=http://gateway $$co.name=gateway-auth $$co.namespace=other \
+	for invalid in gateway.url=http://gateway $$gw.name=,gateway.url=http://gateway $$co.name=gateway-auth $$co.namespace=other \
 	  gateway.username=admin,$$gw.usernameKey=user gateway.username=admin,$$gw.tokenKey=jwt \
 	  gateway.username=admin,$$gw.name= gateway.username= gateway.username=bad:user \
 	  $$gw.name=,$$gw.usernameKey=login $$gw.usernameKey= $$co.passwordKey=../pw $$gw.usernameKey=password \

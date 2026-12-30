@@ -81,9 +81,6 @@ spec:
             - --{{ $role }}-credentials-dir=/etc/credentials/{{ $role }}
             {{- end }}
             {{- end }}
-            {{- range .Values.coordinator.allowedURLs }}
-            - {{ printf "--allowed-coordinator-url=%s" . | quote }}
-            {{- end }}
             {{- range .Values.operator.extraArgs }}
             - {{ . | quote }}
             {{- end }}

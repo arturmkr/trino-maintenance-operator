@@ -87,17 +87,12 @@ func manager() {
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
 	var gatewayURL, gatewayDir, gatewayUsername, coordinatorDir string
-	var allowedCoordinators []string
 	var waitingInterval, pollInterval, httpTimeout time.Duration
 	flag.StringVar(&gatewayURL, "gateway-url", os.Getenv("GATEWAY_URL"),
 		"Base URL of the Trino Gateway, e.g. https://trino-gateway.example.com (env GATEWAY_URL). Required.")
 	flag.StringVar(&gatewayDir, "gateway-credentials-dir", "", "Gateway Secret volume directory")
 	flag.StringVar(&gatewayUsername, "gateway-username", "", "Static Basic username for a password-only Gateway Secret")
 	flag.StringVar(&coordinatorDir, "coordinator-credentials-dir", "", "Shared coordinator Secret volume directory")
-	flag.Func("allowed-coordinator-url", "Trusted coordinator HTTPS base URL (repeatable)", func(s string) error {
-		allowedCoordinators = append(allowedCoordinators, s)
-		return nil
-	})
 	flag.DurationVar(&waitingInterval, "waiting-interval", 15*time.Second,
 		"How often a waiting Drain rechecks Gateway ownership.")
 	flag.DurationVar(&pollInterval, "poll-interval", 5*time.Second,
@@ -146,7 +141,7 @@ func manager() {
 		setupLog.Error(err, "Invalid Trino Gateway configuration")
 		os.Exit(1)
 	}
-	trinoClient, err := trino.NewHTTPClient(httpClient, coordinatorDir, allowedCoordinators)
+	trinoClient, err := trino.NewHTTPClient(httpClient, coordinatorDir, gatewayClient)
 	if err != nil {
 		setupLog.Error(err, "Invalid coordinator authentication configuration")
 		os.Exit(1)

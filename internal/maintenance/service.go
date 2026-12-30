@@ -6,8 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
-	"net/url"
 	"slices"
 	"strings"
 
@@ -33,46 +31,14 @@ type Snapshot struct {
 	coordinator string
 }
 
-func coordinatorKey(raw string) (string, error) {
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return "", fmt.Errorf("expected an HTTP(S) coordinator URL without credentials, query or fragment")
-	}
-	port := u.Port()
-	if port == "" {
-		port = "80"
-		if u.Scheme == "https" {
-			port = "443"
-		}
-	}
-	return u.Scheme + "://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port) + strings.TrimRight(u.EscapedPath(), "/"), nil
-}
-
 // A cluster is identified by its coordinator URL, not by its route names.
 func (s *Service) Inspect(ctx context.Context, coordinatorURL string) (Snapshot, error) {
-	bs, err := s.Gateway.ListBackends(ctx)
+	routes, err := gateway.CoordinatorRoutes(ctx, s.Gateway, coordinatorURL)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	endpoint, err := coordinatorKey(coordinatorURL)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	view := Snapshot{coordinator: endpoint}
-	for _, route := range bs {
-		key, err := coordinatorKey(route.ProxyTo)
-		if err != nil {
-			return Snapshot{}, fmt.Errorf("invalid address on Gateway route %q: %w", route.Name, err)
-		}
-		if key == endpoint {
-			view.Routes = append(view.Routes, route)
-		}
-	}
-	if len(view.Routes) == 0 {
-		return Snapshot{}, fmt.Errorf("no Gateway route points to coordinator %s", endpoint)
-	}
-	slices.SortFunc(view.Routes, func(a, b gateway.Backend) int { return strings.Compare(a.Name, b.Name) })
-	return view, nil
+	slices.SortFunc(routes, func(a, b gateway.Backend) int { return strings.Compare(a.Name, b.Name) })
+	return Snapshot{Routes: routes, coordinator: coordinatorURL}, nil
 }
 
 func (v Snapshot) Offline() bool {
@@ -80,8 +46,7 @@ func (v Snapshot) Offline() bool {
 }
 
 func (v Snapshot) Serves(rawURL string) bool {
-	key, err := coordinatorKey(rawURL)
-	return err == nil && key == v.coordinator
+	return gateway.SameCoordinator(rawURL, v.coordinator)
 }
 
 func (v Snapshot) Receipt() []Route {

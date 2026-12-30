@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -72,6 +73,72 @@ func NewHTTPClient(baseURL, credentialsDir string, opts ...Option) (*HTTPClient,
 	c.creds = creds
 	c.http = credentials.HTTPClient(c.http)
 	return c, nil
+}
+
+// Secure reports whether Gateway registrations come from an HTTPS endpoint.
+func (c *HTTPClient) Secure() bool {
+	return c != nil && strings.HasPrefix(strings.ToLower(c.baseURL), "https://")
+}
+
+// ResolveCoordinator returns the actual registered address, including when the
+// backend is OFF for maintenance. A CR alone never supplies the request target.
+func (c *HTTPClient) ResolveCoordinator(ctx context.Context, raw string) (string, error) {
+	routes, err := CoordinatorRoutes(ctx, c, raw)
+	if err != nil {
+		return "", err
+	}
+	return routes[0].ProxyTo, nil
+}
+
+func coordinatorKey(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || strings.ContainsAny(raw, "?#") {
+		return "", errors.New("expected an HTTP(S) coordinator URL without credentials, query or fragment")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+	}
+	return u.Scheme + "://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port) + strings.TrimRight(u.EscapedPath(), "/"), nil
+}
+
+// SameCoordinator compares endpoint identities without resolving DNS aliases.
+func SameCoordinator(a, b string) bool {
+	left, err := coordinatorKey(a)
+	if err != nil {
+		return false
+	}
+	right, err := coordinatorKey(b)
+	return err == nil && left == right
+}
+
+// CoordinatorRoutes uses the same identity rules for maintenance and credential delivery.
+func CoordinatorRoutes(ctx context.Context, gw Client, raw string) ([]Backend, error) {
+	endpoint, err := coordinatorKey(raw)
+	if err != nil {
+		return nil, err
+	}
+	backends, err := gw.ListBackends(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var routes []Backend
+	for _, route := range backends {
+		key, err := coordinatorKey(route.ProxyTo)
+		if err != nil {
+			return nil, fmt.Errorf("invalid address on Gateway route %q: %w", route.Name, err)
+		}
+		if key == endpoint {
+			routes = append(routes, route)
+		}
+	}
+	if len(routes) == 0 {
+		return nil, fmt.Errorf("no Gateway route points to coordinator %s", endpoint)
+	}
+	return routes, nil
 }
 
 func (c *HTTPClient) ListBackends(ctx context.Context) ([]Backend, error) {

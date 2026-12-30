@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/arturmkr/trino-maintenance-operator/internal/fakes"
+	"github.com/arturmkr/trino-maintenance-operator/internal/gateway"
 	"github.com/arturmkr/trino-maintenance-operator/internal/trino"
 	"github.com/arturmkr/trino-maintenance-operator/test/volumetest"
 )
@@ -138,6 +139,15 @@ func TestReadableBadMetricsAreNotAnOutage(t *testing.T) {
 	}
 }
 
+func registry(t *testing.T, url string) *gateway.HTTPClient {
+	t.Helper()
+	srv := httptest.NewTLSServer(fakes.NewGateway(gateway.Backend{Name: "test", ProxyTo: url}))
+	t.Cleanup(srv.Close)
+	gw, err := gateway.NewHTTPClient(srv.URL, "", gateway.WithHTTPClient(srv.Client()))
+	require.NoError(t, err)
+	return gw
+}
+
 func TestHTTPClient_Auth(t *testing.T) {
 	var user, pass, trinoUser string
 	var hasBasic bool
@@ -160,7 +170,7 @@ func TestHTTPClient_Auth(t *testing.T) {
 
 	dir := t.TempDir()
 	volumetest.Project(t, dir, map[string]string{"username": "ops", "password": "pw"})
-	c, err = trino.NewHTTPClient(srv.Client(), dir, []string{srv.URL})
+	c, err = trino.NewHTTPClient(srv.Client(), dir, registry(t, srv.URL))
 	require.NoError(t, err)
 	if _, err := c.QueryStats(context.Background(), trino.Coordinator{URL: srv.URL}); err != nil {
 		t.Fatal(err)
@@ -186,14 +196,17 @@ func TestCoordinatorTrustBoundary(t *testing.T) {
 	defer srv.Close()
 	_, err := trino.NewHTTPClient(nil, dir, nil)
 	require.Error(t, err)
-	_, err = trino.NewHTTPClient(nil, dir, []string{"http://insecure"})
-	require.Error(t, err)
-	untrusted, err := trino.NewHTTPClient(nil, dir, []string{srv.URL})
+	insecure, err := gateway.NewHTTPClient("http://insecure", "")
+	require.NoError(t, err)
+	_, err = trino.NewHTTPClient(nil, dir, insecure)
+	require.ErrorContains(t, err, "HTTPS Gateway")
+	gw := registry(t, srv.URL)
+	untrusted, err := trino.NewHTTPClient(nil, dir, gw)
 	require.NoError(t, err)
 	_, err = untrusted.Info(t.Context(), trino.Coordinator{URL: srv.URL})
 	require.Error(t, err, "untrusted TLS certificate")
 	require.NotErrorIs(t, err, trino.ErrUnavailable)
-	c, err := trino.NewHTTPClient(srv.Client(), dir, []string{srv.URL})
+	c, err := trino.NewHTTPClient(srv.Client(), dir, gw)
 	require.NoError(t, err)
 	for _, base := range []string{srv.URL + "/other", srv.URL + "?q=1", "https://other.example", "http://insecure"} {
 		_, err = c.Info(t.Context(), trino.Coordinator{URL: base})

@@ -36,13 +36,12 @@ gateway:
 
 coordinator:
   # Shared Basic authentication for GET /metrics and GET /v1/info.
+  # Requires HTTPS for Gateway and the registered coordinator proxyTo URLs.
   credentialsSecret:
     name: ""
     # Both values must be in this Secret. Override either or both key names.
     # usernameKey: username
     # passwordKey: password
-  # Exact trusted HTTPS base URLs, required only when authentication is enabled.
-  allowedURLs: []
 
 operator:
   # How often a waiting Drain rechecks Gateway ownership.

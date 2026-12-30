@@ -132,9 +132,6 @@ gateway:
 coordinator:
   credentialsSecret:
     name: trino-maintenance-auth
-  allowedURLs:
-    - https://trino-general.example.com
-    - https://trino-etl.example.com
 ```
 
 Install into the namespace containing the Secrets, for example `-n trino -f values.yaml`.
@@ -149,12 +146,18 @@ With `gateway.username`, only the password is mounted. Omit `gateway.username` t
 `usernameKey` or Bearer authentication. Do not mix Basic and Bearer settings.
 See the [chart examples and validation rules](charts/trino-maintenance-operator/README.md).
 
-Empty `credentialsSecret.name` disables authentication independently for each client. Leave
-`coordinator.allowedURLs` empty when anonymous. When authenticated, explicitly list every trusted
-coordinator HTTPS base URL, including port and any base path. Only trailing slashes are ignored.
-A TrinoCluster or Gateway entry cannot add a trusted credential destination. Keep control of this
-list, DNS, certificate issuance and Gateway registrations with the platform team. No redirects
-are followed. TLS verification is always enabled. For private roots, mount a CA bundle via
+Empty `credentialsSecret.name` disables authentication independently for each client.
+When coordinator authentication is enabled, both Gateway and the coordinator must use HTTPS.
+Before each authenticated `/metrics` or `/v1/info` request, the operator reads the current
+Gateway registrations and uses the matching `proxyTo` URL, even if the route is OFF. It compares
+scheme, host, port and base path using the same rules as Drain. A missing registration or failed
+Gateway lookup blocks the request; it is not a coordinator outage or evidence of idleness.
+Adding a registered cluster needs no operator values change or restart.
+
+**Gateway registration is a trust boundary.** Anyone able to change `proxyTo` can designate
+a destination for the shared credentials. Restrict registration writes, DNS and certificate
+issuance to trusted administrators. A TrinoCluster alone cannot authorize a destination.
+No redirects are followed. TLS verification is always enabled. For private roots, mount a CA bundle via
 `extraVolumes` and `extraVolumeMounts` and set `SSL_CERT_FILE` in `extraEnv` to its path.
 
 Never pass passwords or tokens as Helm values, flags or environment variables. The optional static
@@ -185,7 +188,7 @@ spec:
 
 `TrinoCluster` lives with the workload. Its coordinator URL is immutable.
 The HTTP examples here are anonymous only. Authenticated registrations must match the HTTPS
-addresses in the operator configuration and the corresponding Gateway routes.
+addresses in the corresponding Gateway routes.
 
 **Multiple groups:** the mapping is in the Gateway registrations, not in another CR:
 

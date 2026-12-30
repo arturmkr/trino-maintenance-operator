@@ -123,15 +123,7 @@ Validate gateway values
 {{- if and $gw (eq $gw $co) }}
 {{- fail "Gateway and coordinator must use different credential Secrets" }}
 {{- end }}
-{{- if and $gw (not (hasPrefix "https://" .Values.gateway.url)) }}
-{{- fail "Gateway authentication requires HTTPS" }}
-{{- end }}
-{{- if ne (empty $co) (empty .Values.coordinator.allowedURLs) }}
-{{- fail "configure coordinator.credentialsSecret.name and coordinator.allowedURLs together" }}
-{{- end }}
-{{- range .Values.coordinator.allowedURLs }}
-{{- if not (hasPrefix "https://" .) }}
-{{- fail "coordinator authentication requires HTTPS" }}
-{{- end }}
+{{- if and (or $gw $co) (not (hasPrefix "https://" .Values.gateway.url)) }}
+{{- fail "gateway.url must use HTTPS when Gateway or coordinator authentication is enabled" }}
 {{- end }}
 {{- end }}

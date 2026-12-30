@@ -16,39 +16,38 @@ import (
 	"unicode/utf8"
 )
 
+// CoordinatorRegistry resolves a requested URL against the current Gateway registrations.
+type CoordinatorRegistry interface {
+	Secure() bool
+	ResolveCoordinator(context.Context, string) (string, error)
+}
+
 // Source stores configuration only, never the contents of the Secret.
 type Source struct {
 	dir            string
-	gateway        bool
+	gatewayBase    string
 	staticUsername string
-	allowed        map[string]bool
+	registry       CoordinatorRegistry
 }
 
 func Gateway(dir, base, username string) (Source, error) {
 	if username != "" && dir == "" {
 		return Source{}, errors.New("Gateway username requires a password Secret")
 	}
-	return newSource(Source{dir: dir, gateway: true, staticUsername: username}, []string{base})
+	if !validBase(base, dir != "") {
+		return Source{}, errors.New("invalid endpoint; authentication requires an HTTPS base URL")
+	}
+	return newSource(Source{dir: dir, gatewayBase: strings.TrimRight(base, "/"), staticUsername: username})
 }
 
-func Coordinator(dir string, allowed []string) (Source, error) {
-	if dir != "" && len(allowed) == 0 {
-		return Source{}, errors.New("coordinator authentication requires explicitly allowed HTTPS URLs")
+func Coordinator(dir string, registry CoordinatorRegistry) (Source, error) {
+	if dir != "" && (registry == nil || !registry.Secure()) {
+		return Source{}, errors.New("coordinator authentication requires an HTTPS Gateway")
 	}
-	if dir == "" && len(allowed) != 0 {
-		return Source{}, errors.New("coordinator URLs were configured without a credential volume")
-	}
-	return newSource(Source{dir: dir}, allowed)
+	return newSource(Source{dir: dir, registry: registry})
 }
 
-func newSource(s Source, bases []string) (Source, error) {
-	s.allowed = make(map[string]bool)
-	for _, base := range bases {
-		if !validBase(base, s.dir != "") {
-			return Source{}, errors.New("invalid endpoint; authentication requires an HTTPS base URL")
-		}
-		s.allowed[strings.TrimRight(base, "/")] = true
-	}
+func newSource(s Source) (Source, error) {
 	if s.dir != "" {
 		if _, err := s.load(); err != nil {
 			return Source{}, err
@@ -76,8 +75,16 @@ func HTTPClient(hc *http.Client) *http.Client {
 
 func (s Source) Request(ctx context.Context, method, base, path string, body io.Reader) (*http.Request, error) {
 	base = strings.TrimRight(base, "/")
-	if !validBase(base, s.dir != "") || (s.dir != "" && !s.allowed[base]) {
+	if !validBase(base, s.dir != "") || (s.gatewayBase != "" && base != s.gatewayBase) {
 		return nil, errors.New("untrusted endpoint; refusing request")
+	}
+	if s.dir != "" && s.registry != nil {
+		// Never authorize a request from a previous reconcile's route snapshot.
+		registered, err := s.registry.ResolveCoordinator(ctx, base)
+		if err != nil || !validBase(registered, true) {
+			return nil, errors.New("untrusted coordinator: Gateway could not confirm the HTTPS registration")
+		}
+		base = strings.TrimRight(registered, "/")
 	}
 	req, err := http.NewRequestWithContext(ctx, method, base+path, body)
 	if err != nil {
@@ -94,7 +101,7 @@ func (s Source) Request(ctx context.Context, method, base, path string, body io.
 		req.Header.Set("Authorization", "Bearer "+values.token)
 	} else {
 		req.SetBasicAuth(values.username, values.password)
-		if !s.gateway {
+		if s.gatewayBase == "" {
 			req.Header.Set("X-Trino-User", values.username)
 		}
 	}
@@ -132,7 +139,7 @@ func (s Source) load() (values, error) {
 		*dest = value
 	}
 	if v.token != "" {
-		if !s.gateway || v.username != "" || v.password != "" || !bearer.MatchString(v.token) {
+		if s.gatewayBase == "" || v.username != "" || v.password != "" || !bearer.MatchString(v.token) {
 			return values{}, errors.New("invalid or conflicting token configuration")
 		}
 	} else if v.username == "" || v.password == "" || !utf8.ValidString(v.username) ||

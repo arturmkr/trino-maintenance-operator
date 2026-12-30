@@ -1,6 +1,7 @@
 package credentials_test
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +15,14 @@ import (
 )
 
 const endpoint = "https://trusted.example"
+
+type testRegistry struct{}
+
+func (testRegistry) Secure() bool { return true }
+
+func (testRegistry) ResolveCoordinator(context.Context, string) (string, error) {
+	return endpoint, nil
+}
 
 func TestInvalidProjection(t *testing.T) {
 	for name, data := range map[string]map[string]string{
@@ -36,13 +45,13 @@ func TestInvalidProjection(t *testing.T) {
 			_, err := credentials.Gateway(dir, endpoint, "")
 			require.Error(t, err)
 			require.NotContains(t, err.Error(), "private")
-			_, err = credentials.Coordinator(dir, []string{endpoint})
+			_, err = credentials.Coordinator(dir, testRegistry{})
 			require.Error(t, err)
 		})
 	}
 	dir := t.TempDir()
 	volumetest.Project(t, dir, map[string]string{"token": "valid-token"})
-	_, err := credentials.Coordinator(dir, []string{endpoint})
+	_, err := credentials.Coordinator(dir, testRegistry{})
 	require.Error(t, err)
 }
 
@@ -52,7 +61,7 @@ func TestRotationPinsOneGeneration(t *testing.T) {
 		volumetest.Project(t, dir, map[string]string{"username": value, "password": value})
 	}
 	project("first")
-	source, err := credentials.Coordinator(dir, []string{endpoint})
+	source, err := credentials.Coordinator(dir, testRegistry{})
 	require.NoError(t, err)
 	ctx := t.Context()
 	var wg sync.WaitGroup

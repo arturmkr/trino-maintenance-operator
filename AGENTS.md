@@ -31,8 +31,9 @@ Notes:
 - Run tests only in the Compose runner. Never use a host Kubernetes client or current context.
 - Only the manager mounts credentials: separate read-only Gateway and shared coordinator Secret
   volumes in the operator namespace. Read one `..data` generation per request, never via env,
-  subPath, the Kubernetes Secret API or Jobs. Require verified HTTPS, an operator-controlled
-  coordinator URL allowlist and no redirects. Never record credential values or HTTP error bodies.
+  subPath, the Kubernetes Secret API or Jobs. Require verified HTTPS and no redirects. Resolve
+  each authenticated coordinator request against live Gateway registrations, including OFF routes.
+  Never record credential values or HTTP error bodies.
 - The TrinoMaintenance spec is immutable (CEL rule); a new operation = a new object.
 - Behavioural invariants to preserve: never activate a backend outside `Resume`; never deactivate
   without owning the Gateway window and saving the original route flags; `Failed` is terminal;
