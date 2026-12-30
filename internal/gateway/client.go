@@ -44,9 +44,10 @@ func (e *Error) Error() string {
 
 // HTTPClient talks to a Trino Gateway over HTTP.
 type HTTPClient struct {
-	baseURL string
-	creds   credentials.Source
-	http    *http.Client
+	baseURL  string
+	username string
+	creds    credentials.Source
+	http     *http.Client
 }
 
 // Option customises an HTTPClient.
@@ -55,16 +56,20 @@ type Option func(*HTTPClient)
 // WithHTTPClient replaces the underlying *http.Client.
 func WithHTTPClient(c *http.Client) Option { return func(h *HTTPClient) { h.http = c } }
 
+// WithUsername supplies a non-sensitive Basic username for a password-only volume.
+func WithUsername(username string) Option { return func(h *HTTPClient) { h.username = username } }
+
 // NewHTTPClient creates a client for the gateway at baseURL (scheme + host[:port]).
 func NewHTTPClient(baseURL, credentialsDir string, opts ...Option) (*HTTPClient, error) {
-	creds, err := credentials.Gateway(credentialsDir, baseURL)
-	if err != nil {
-		return nil, err
-	}
-	c := &HTTPClient{baseURL: baseURL, creds: creds}
+	c := &HTTPClient{baseURL: baseURL}
 	for _, o := range opts {
 		o(c)
 	}
+	creds, err := credentials.Gateway(credentialsDir, baseURL, c.username)
+	if err != nil {
+		return nil, err
+	}
+	c.creds = creds
 	c.http = credentials.HTTPClient(c.http)
 	return c, nil
 }

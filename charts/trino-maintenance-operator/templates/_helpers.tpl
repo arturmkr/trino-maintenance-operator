@@ -77,6 +77,19 @@ Validate gateway values
 {{- if not .Values.gateway.url }}
 {{- fail "gateway.url is required (base URL of the Trino Gateway)" }}
 {{- end }}
+{{- if hasKey .Values.gateway "username" }}
+{{- $user := .Values.gateway.username }}
+{{- $secret := .Values.gateway.credentialsSecret }}
+{{- if or (not (kindIs "string" $user)) (empty $user) (ne (trim $user) $user) (regexMatch `[:\p{Cc}]` $user) }}
+{{- fail "gateway.username must be a nonempty string without colons, control characters or surrounding whitespace" }}
+{{- end }}
+{{- if not $secret.name }}
+{{- fail "gateway.username requires gateway.credentialsSecret.name" }}
+{{- end }}
+{{- if or (hasKey $secret "usernameKey") (hasKey $secret "tokenKey") }}
+{{- fail "gateway.username cannot be combined with usernameKey or tokenKey" }}
+{{- end }}
+{{- end }}
 {{- range $role := list "gateway" "coordinator" }}
 {{- $secret := (index $.Values $role).credentialsSecret }}
 {{- if and $secret.namespace (ne $secret.namespace $.Release.Namespace) }}
@@ -100,7 +113,8 @@ Validate gateway values
 {{- if and $basic $secret.tokenKey }}
 {{- fail "gateway.credentialsSecret.tokenKey cannot be combined with Basic authentication settings" }}
 {{- end }}
-{{- if eq (default "username" $secret.usernameKey) (default "password" $secret.passwordKey) }}
+{{- $static := and (eq $role "gateway") $.Values.gateway.username }}
+{{- if and (not $static) (eq (default "username" $secret.usernameKey) (default "password" $secret.passwordKey)) }}
 {{- fail (printf "%s username and password keys must be different" $role) }}
 {{- end }}
 {{- end }}

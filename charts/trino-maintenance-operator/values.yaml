@@ -18,6 +18,9 @@ fullnameOverride: ""
 gateway:
   # Base URL of the Trino Gateway, e.g. https://trino-gateway.example.com. Required.
   url: ""
+  # Optional non-sensitive Basic username for a password-only Secret.
+  # Omit this field when using usernameKey or Bearer authentication.
+  # username: admin
   # Secret holding the credentials for the Gateway backend API. Keys:
   #   username / password - HTTP basic auth (Gateway form/basic authentication,
   #                         USER and API privileges; also ADMIN for slash-containing backend names)
@@ -25,7 +28,7 @@ gateway:
   credentialsSecret:
     # Empty disables authentication. Name alone auto-detects Basic or Bearer.
     name: ""
-    # Basic: both values must be in this Secret. Override either or both key names.
+    # Basic: override either key. With gateway.username, only passwordKey is used.
     # usernameKey: username
     # passwordKey: password
     # Alternatively, select a Bearer token (no Basic settings).

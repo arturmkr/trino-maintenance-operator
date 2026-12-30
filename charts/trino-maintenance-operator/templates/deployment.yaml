@@ -7,7 +7,9 @@
 {{- $name := printf "%s-credentials" $role -}}
 {{- $secret := dict "secretName" $keys.name -}}
 {{- /* Without explicit settings mount the whole Secret for Basic/Bearer detection. */ -}}
-{{- if $keys.tokenKey -}}
+{{- if and (eq $role "gateway") $.Values.gateway.username -}}
+{{- $_ := set $secret "items" (list (dict "key" (default "password" $keys.passwordKey) "path" "password")) -}}
+{{- else if $keys.tokenKey -}}
 {{- $_ := set $secret "items" (list (dict "key" $keys.tokenKey "path" "token")) -}}
 {{- else if or $keys.usernameKey $keys.passwordKey -}}
 {{- $_ := set $secret "items" (list
@@ -71,6 +73,9 @@ spec:
             - --waiting-interval={{ .Values.operator.waitingInterval }}
             - --poll-interval={{ .Values.operator.pollInterval }}
             - --http-timeout={{ .Values.operator.httpTimeout }}
+            {{- with .Values.gateway.username }}
+            - {{ printf "--gateway-username=%s" (replace "$" "$$" .) | quote }}
+            {{- end }}
             {{- range $role := list "gateway" "coordinator" }}
             {{- if (index $.Values $role).credentialsSecret.name }}
             - --{{ $role }}-credentials-dir=/etc/credentials/{{ $role }}

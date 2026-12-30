@@ -74,11 +74,21 @@ _helm-lint:
 	for pair in admin_username:username admin_password:password login:username pass:password; do \
 	  grep -A1 "key: $${pair%:*}$$" <<< "$$render" | grep -q "path: $${pair#*:}$$"; \
 	done; \
+	for key in password admin_password; do \
+	  settings="$$auth,gateway.username=admin,$$gw.name=trino-app-gateway-admin-password"; \
+	  if [[ $$key != password ]]; then settings="$$settings,$$gw.passwordKey=$$key"; fi; \
+	  render="$$(helm template test $(HELM_CHART) --set "$$settings")"; \
+	  grep -q -- '--gateway-username=admin' <<< "$$render"; \
+	  test "$$(grep -c 'key: ' <<< "$$render")" = 1; \
+	  grep -A1 "key: $$key$$" <<< "$$render" | grep -q 'path: password$$'; \
+	done; \
 	render="$$(helm template test $(HELM_CHART) --set "$$auth,$$gw.tokenKey=access_token,$$co.passwordKey=pw")"; \
 	test "$$(grep -c 'key: ' <<< "$$render")" = 3; \
 	grep -A1 'key: access_token$$' <<< "$$render" | grep -q 'path: token$$'; \
 	grep -A1 'key: username$$' <<< "$$render" | grep -q 'path: username$$'; \
 	for invalid in gateway.url=http://gateway $$co.name=gateway-auth $$co.namespace=other \
+	  gateway.username=admin,$$gw.usernameKey=user gateway.username=admin,$$gw.tokenKey=jwt \
+	  gateway.username=admin,$$gw.name= gateway.username= gateway.username=bad:user \
 	  $$gw.name=,$$gw.usernameKey=login $$gw.usernameKey= $$co.passwordKey=../pw $$gw.usernameKey=password \
 	  $$co.tokenKey=jwt $$gw.tokenKey=jwt,$$basic; do \
 	  if helm template test $(HELM_CHART) --set "$$auth,$$invalid" >/dev/null 2>&1; then echo "Accepted invalid $$invalid"; exit 1; fi; \

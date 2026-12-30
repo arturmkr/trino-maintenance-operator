@@ -118,15 +118,16 @@ customize and enable `config/default/credentials_patch.yaml` in `config/default/
 
 Configure credentials in the **operator** chart only, not the workload chart. Each configured Secret
 must exist in the operator release namespace. Use different Secrets and service identities.
-For Basic authentication, store both the username and the password in the same Secret.
-For example, the Gateway below uses custom keys and the coordinator uses the standard pair:
+For Basic authentication, store both values in the same Secret, or set a non-sensitive
+`gateway.username` for a password-only Gateway Secret. The coordinator always reads both values
+from its own Secret. For example:
 
 ```yaml
 gateway:
   url: https://trino-gateway.example.com
+  username: admin
   credentialsSecret:
-    name: trino-gateway-auth
-    usernameKey: admin_username
+    name: trino-app-gateway-admin-password
     passwordKey: admin_password
 coordinator:
   credentialsSecret:
@@ -144,7 +145,8 @@ With just `credentialsSecret.name`, the manager reads `username` and `password` 
 `token` (Gateway Bearer only). Existing configurations need no changes. To select different keys,
 set `credentialsSecret.usernameKey` and/or `passwordKey`, or `tokenKey` for Gateway Bearer.
 The chart maps these keys to the standard filenames using Kubernetes `secret.items`.
-Do not mix Basic and Bearer settings.
+With `gateway.username`, only the password is mounted. Omit `gateway.username` to use
+`usernameKey` or Bearer authentication. Do not mix Basic and Bearer settings.
 See the [chart examples and validation rules](charts/trino-maintenance-operator/README.md).
 
 Empty `credentialsSecret.name` disables authentication independently for each client. Leave
@@ -155,8 +157,8 @@ list, DNS, certificate issuance and Gateway registrations with the platform team
 are followed. TLS verification is always enabled. For private roots, mount a CA bundle via
 `extraVolumes` and `extraVolumeMounts` and set `SSL_CERT_FILE` in `extraEnv` to its path.
 
-Never pass credential values as Helm values, flags or environment variables. Only directory
-paths and trusted URLs are passed to the manager. No Secret API permissions are needed by either
+Never pass passwords or tokens as Helm values, flags or environment variables. The optional static
+Gateway username is visible in the manager arguments. No Secret API permissions are needed by either
 ServiceAccount; kubelet mounts the volumes. Jobs never receive either volume.
 
 Update the keys of each Secret together. Use nonempty values without trailing newlines, no colon

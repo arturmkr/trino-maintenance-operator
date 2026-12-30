@@ -33,7 +33,7 @@ func TestInvalidProjection(t *testing.T) {
 			if data != nil {
 				volumetest.Project(t, dir, data)
 			}
-			_, err := credentials.Gateway(dir, endpoint)
+			_, err := credentials.Gateway(dir, endpoint, "")
 			require.Error(t, err)
 			require.NotContains(t, err.Error(), "private")
 			_, err = credentials.Coordinator(dir, []string{endpoint})

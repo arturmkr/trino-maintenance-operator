@@ -135,6 +135,45 @@ func TestBasicAuth(t *testing.T) {
 	}
 }
 
+func TestStaticUsernameAndPasswordRotation(t *testing.T) {
+	fg := fakes.NewGateway()
+	fg.Username, fg.Password = "admin", "current"
+	srv := httptest.NewTLSServer(fg)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	// Kubernetes maps admin_password to password via secret.items.
+	volumetest.Project(t, dir, map[string]string{"password": "expired"})
+	c, err := gateway.NewHTTPClient(srv.URL, dir, gateway.WithHTTPClient(srv.Client()), gateway.WithUsername("admin"))
+	require.NoError(t, err)
+	_, err = c.ListBackends(t.Context())
+	require.ErrorContains(t, err, "401")
+	volumetest.Project(t, dir, map[string]string{"password": "current"})
+	_, err = c.ListBackends(t.Context())
+	require.NoError(t, err)
+
+	for _, data := range []map[string]string{
+		{}, {"password": ""}, {"password": "current", "username": "admin"}, {"token": "jwt"},
+	} {
+		volumetest.Project(t, dir, data)
+		_, err = c.ListBackends(t.Context())
+		require.Error(t, err)
+	}
+	require.Len(t, fg.Calls(), 2, "invalid projections must fail before sending a request")
+}
+
+func TestInvalidStaticUsername(t *testing.T) {
+	const url = "https://gateway.example.com"
+	_, err := gateway.NewHTTPClient(url, "", gateway.WithUsername("admin"))
+	require.Error(t, err)
+	dir := t.TempDir()
+	volumetest.Project(t, dir, map[string]string{"password": "valid"})
+	for _, user := range []string{" ", " admin", "admin ", "bad:user", "bad\nuser", "\xff"} {
+		_, err := gateway.NewHTTPClient(url, dir, gateway.WithUsername(user))
+		require.Error(t, err)
+	}
+}
+
 func TestBearerToken(t *testing.T) {
 	var got string
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

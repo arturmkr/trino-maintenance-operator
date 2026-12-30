@@ -18,13 +18,17 @@ import (
 
 // Source stores configuration only, never the contents of the Secret.
 type Source struct {
-	dir     string
-	gateway bool
-	allowed map[string]bool
+	dir            string
+	gateway        bool
+	staticUsername string
+	allowed        map[string]bool
 }
 
-func Gateway(dir, base string) (Source, error) {
-	return newSource(dir, true, []string{base})
+func Gateway(dir, base, username string) (Source, error) {
+	if username != "" && dir == "" {
+		return Source{}, errors.New("Gateway username requires a password Secret")
+	}
+	return newSource(Source{dir: dir, gateway: true, staticUsername: username}, []string{base})
 }
 
 func Coordinator(dir string, allowed []string) (Source, error) {
@@ -34,18 +38,18 @@ func Coordinator(dir string, allowed []string) (Source, error) {
 	if dir == "" && len(allowed) != 0 {
 		return Source{}, errors.New("coordinator URLs were configured without a credential volume")
 	}
-	return newSource(dir, false, allowed)
+	return newSource(Source{dir: dir}, allowed)
 }
 
-func newSource(dir string, gateway bool, bases []string) (Source, error) {
-	s := Source{dir: dir, gateway: gateway, allowed: make(map[string]bool)}
+func newSource(s Source, bases []string) (Source, error) {
+	s.allowed = make(map[string]bool)
 	for _, base := range bases {
-		if !validBase(base, dir != "") {
+		if !validBase(base, s.dir != "") {
 			return Source{}, errors.New("invalid endpoint; authentication requires an HTTPS base URL")
 		}
 		s.allowed[strings.TrimRight(base, "/")] = true
 	}
-	if dir != "" {
+	if s.dir != "" {
 		if _, err := s.load(); err != nil {
 			return Source{}, err
 		}
@@ -109,7 +113,7 @@ func (s Source) load() (values, error) {
 		return values{}, errors.New("credential volume unavailable")
 	}
 	defer func() { _ = root.Close() }()
-	var v values
+	v := values{username: s.staticUsername}
 	for key, dest := range map[string]*string{"username": &v.username, "password": &v.password, "token": &v.token} {
 		b, err := root.ReadFile(key)
 		if errors.Is(err, os.ErrNotExist) {
@@ -117,6 +121,9 @@ func (s Source) load() (values, error) {
 		}
 		if err != nil {
 			return values{}, errors.New("could not read credential volume")
+		}
+		if key == "username" && s.staticUsername != "" {
+			return values{}, errors.New("Gateway username cannot also be supplied by the Secret")
 		}
 		value := string(b)
 		if !utf8.Valid(b) || strings.TrimSpace(value) == "" || strings.IndexFunc(value, unicode.IsControl) >= 0 {
@@ -128,7 +135,9 @@ func (s Source) load() (values, error) {
 		if !s.gateway || v.username != "" || v.password != "" || !bearer.MatchString(v.token) {
 			return values{}, errors.New("invalid or conflicting token configuration")
 		}
-	} else if v.username == "" || v.password == "" || strings.Contains(v.username, ":") || strings.TrimSpace(v.username) != v.username {
+	} else if v.username == "" || v.password == "" || !utf8.ValidString(v.username) ||
+		strings.IndexFunc(v.username, unicode.IsControl) >= 0 || strings.Contains(v.username, ":") ||
+		strings.TrimSpace(v.username) != v.username {
 		return values{}, errors.New("invalid or incomplete basic authentication configuration")
 	}
 	return v, nil
